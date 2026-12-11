@@ -1,0 +1,342 @@
+#include "frame.h"
+
+#include "rcwriter.h"
+
+#include <algorithm>
+#include <cmath>
+#include <string>
+
+namespace rcterm {
+
+namespace {
+
+uint32_t blend(uint32_t a, uint32_t b, float t) {
+    auto ch = [&](int shift) {
+        const float x = float((a >> shift) & 0xff), y = float((b >> shift) & 0xff);
+        return uint32_t(std::lround(x + (y - x) * t)) << shift;
+    };
+    return 0xFF000000u | ch(16) | ch(8) | ch(0);
+}
+
+void appendUtf8(std::string &s, char32_t c) {
+    if (c < 0x80) s += char(c);
+    else if (c < 0x800) { s += char(0xC0 | (c >> 6)); s += char(0x80 | (c & 0x3F)); }
+    else if (c < 0x10000) {
+        s += char(0xE0 | (c >> 12));
+        s += char(0x80 | ((c >> 6) & 0x3F));
+        s += char(0x80 | (c & 0x3F));
+    } else {
+        s += char(0xF0 | (c >> 18));
+        s += char(0x80 | ((c >> 12) & 0x3F));
+        s += char(0x80 | ((c >> 6) & 0x3F));
+        s += char(0x80 | (c & 0x3F));
+    }
+}
+
+// ── Box drawing and blocks, drawn as rectangles so lines meet across cells ──────────────
+// Each arm (left, right, up, down): 0 none, 1 light, 2 heavy, 3 double.
+struct Arms { uint8_t l, r, u, d; };
+
+bool boxArms(char32_t c, Arms &a) {
+    switch (c) {
+    case U'─': case U'┄': case U'┈': case U'╌': a = {1, 1, 0, 0}; return true;
+    case U'━': case U'┅': case U'┉': case U'╍': a = {2, 2, 0, 0}; return true;
+    case U'│': case U'┆': case U'┊': case U'╎': a = {0, 0, 1, 1}; return true;
+    case U'┃': case U'┇': case U'┋': case U'╏': a = {0, 0, 2, 2}; return true;
+    case U'┌': case U'╭': a = {0, 1, 0, 1}; return true;
+    case U'┐': case U'╮': a = {1, 0, 0, 1}; return true;
+    case U'└': case U'╰': a = {0, 1, 1, 0}; return true;
+    case U'┘': case U'╯': a = {1, 0, 1, 0}; return true;
+    case U'┏': a = {0, 2, 0, 2}; return true;
+    case U'┓': a = {2, 0, 0, 2}; return true;
+    case U'┗': a = {0, 2, 2, 0}; return true;
+    case U'┛': a = {2, 0, 2, 0}; return true;
+    case U'├': a = {0, 1, 1, 1}; return true;
+    case U'┤': a = {1, 0, 1, 1}; return true;
+    case U'┬': a = {1, 1, 0, 1}; return true;
+    case U'┴': a = {1, 1, 1, 0}; return true;
+    case U'┼': a = {1, 1, 1, 1}; return true;
+    case U'┣': a = {0, 2, 2, 2}; return true;
+    case U'┫': a = {2, 0, 2, 2}; return true;
+    case U'┳': a = {2, 2, 0, 2}; return true;
+    case U'┻': a = {2, 2, 2, 0}; return true;
+    case U'╋': a = {2, 2, 2, 2}; return true;
+    case U'═': a = {3, 3, 0, 0}; return true;
+    case U'║': a = {0, 0, 3, 3}; return true;
+    case U'╔': a = {0, 3, 0, 3}; return true;
+    case U'╗': a = {3, 0, 0, 3}; return true;
+    case U'╚': a = {0, 3, 3, 0}; return true;
+    case U'╝': a = {3, 0, 3, 0}; return true;
+    case U'╠': a = {0, 3, 3, 3}; return true;
+    case U'╣': a = {3, 0, 3, 3}; return true;
+    case U'╦': a = {3, 3, 0, 3}; return true;
+    case U'╩': a = {3, 3, 3, 0}; return true;
+    case U'╬': a = {3, 3, 3, 3}; return true;
+    case U'╴': a = {1, 0, 0, 0}; return true;
+    case U'╶': a = {0, 1, 0, 0}; return true;
+    case U'╵': a = {0, 0, 1, 0}; return true;
+    case U'╷': a = {0, 0, 0, 1}; return true;
+    default: return false;
+    }
+}
+
+/** Draws c in the cell at (x, y) as rectangles, if it is one drawn so; false otherwise. */
+bool drawShape(RcWriter &w, char32_t c, float x, float y, float cw, float ch, uint32_t fg, uint32_t bg) {
+    const float light = std::max(1.0f, std::round(ch / 18.0f));
+    const float heavy = light * 2;
+    Arms a;
+    if (boxArms(c, a)) {
+        w.color(fg);
+        // Centre lines, and the double line's strokes on either side of them.
+        const float cxl = x + std::round(cw / 2 - light / 2) + light / 2;
+        const float cyl = y + std::round(ch / 2 - light / 2) + light / 2;
+        const float g = light * 1.5f;
+        auto thickness = [&](int kind) { return kind == 2 ? heavy : light; };
+        // One arm: from the cell's edge on side s (-1 left / up, +1 right / down) to the
+        // middle, where it stops at, or runs through, the arms across it.
+        auto arm = [&](int kind, bool horizontal, int s) {
+            if (!kind) return;
+            const int perpA = horizontal ? a.u : a.l, perpB = horizontal ? a.d : a.r;
+            const int perp = std::max(perpA, perpB);
+            const float c = horizontal ? cxl : cyl, across = horizontal ? cyl : cxl;
+            const float edge = horizontal ? (s < 0 ? x : x + cw) : (s < 0 ? y : y + ch);
+            const float t = thickness(kind), tp = perp ? thickness(perp) : light;
+            const float offsets[2] = {kind == 3 ? -g : 0, g};
+            for (int k = 0; k < (kind == 3 ? 2 : 1); k++) {
+                const float o = offsets[k];
+                float end;
+                if (!perp) end = c - s * t / 2;                                        // straight on
+                else if (perpA && perpB) end = perp == 3 ? c + s * (g - light / 2) : c - s * tp / 2; // a cross
+                else {                                                                 // a corner or a tee
+                    const int v = perpA ? -1 : 1;
+                    end = c + o * float(s * v) - s * (perp == 3 ? light / 2 : tp / 2);
+                }
+                const float lo = std::min(edge, end), hi = std::max(edge, end);
+                const float a0 = across + o - t / 2, a1 = across + o + t / 2;
+                if (horizontal) w.rect(lo, a0, hi, a1);
+                else w.rect(a0, lo, a1, hi);
+            }
+        };
+        arm(a.l, true, -1);
+        arm(a.r, true, 1);
+        arm(a.u, false, -1);
+        arm(a.d, false, 1);
+        return true;
+    }
+    if (c >= U'▁' && c <= U'█') { // lower eighths, up to the full block
+        const float h = ch * float(c - U'▁' + 1) / 8;
+        w.color(fg);
+        w.rect(x, y + ch - h, x + cw, y + ch);
+        return true;
+    }
+    switch (c) {
+    case U'▀': w.color(fg); w.rect(x, y, x + cw, y + std::round(ch / 2)); return true;
+    case U'▌': w.color(fg); w.rect(x, y, x + std::round(cw / 2), y + ch); return true;
+    case U'▐': w.color(fg); w.rect(x + std::round(cw / 2), y, x + cw, y + ch); return true;
+    case U'▔': w.color(fg); w.rect(x, y, x + cw, y + ch / 8); return true;
+    case U'▕': w.color(fg); w.rect(x + cw * 7 / 8, y, x + cw, y + ch); return true;
+    case U'▏': w.color(fg); w.rect(x, y, x + cw / 8, y + ch); return true;
+    case U'░': w.color(blend(bg, fg, 0.25f)); w.rect(x, y, x + cw, y + ch); return true;
+    case U'▒': w.color(blend(bg, fg, 0.5f)); w.rect(x, y, x + cw, y + ch); return true;
+    case U'▓': w.color(blend(bg, fg, 0.75f)); w.rect(x, y, x + cw, y + ch); return true;
+    case U'▖': w.color(fg); w.rect(x, y + ch / 2, x + cw / 2, y + ch); return true;
+    case U'▗': w.color(fg); w.rect(x + cw / 2, y + ch / 2, x + cw, y + ch); return true;
+    case U'▘': w.color(fg); w.rect(x, y, x + cw / 2, y + ch / 2); return true;
+    case U'▝': w.color(fg); w.rect(x + cw / 2, y, x + cw, y + ch / 2); return true;
+    default: return false;
+    }
+}
+
+uint32_t indexed256(const Look &look, uint32_t i) {
+    if (i < 16) return look.palette[i];
+    if (i < 232) {
+        static const uint32_t steps[] = {0, 95, 135, 175, 215, 255};
+        i -= 16;
+        return 0xFF000000u | steps[i / 36] << 16 | steps[(i / 6) % 6] << 8 | steps[i % 6];
+    }
+    const uint32_t g = 8 + (i - 232) * 10;
+    return 0xFF000000u | g << 16 | g << 8 | g;
+}
+
+/** A cell's colors as drawn: bold brightens the first eight, inverse swaps, dim fades. */
+struct Resolved { uint32_t fg, bg; int weight; bool italic; };
+
+Resolved resolveCell(const Cell &cell, const Look &look, bool reverseVideo) {
+    const Style &s = cell.style;
+    Color fgc = s.fg;
+    if ((s.attrs & BOLD) && fgc.kind == Color::Indexed && fgc.value < 8) fgc.value += 8;
+    uint32_t fg = look.resolve(fgc, true), bg = look.resolve(s.bg, false);
+    if (reverseVideo) {
+        if (s.fg.kind == Color::Default) fg = look.background;
+        if (s.bg.kind == Color::Default) bg = look.foreground;
+    }
+    if (s.attrs & INVERSE) std::swap(fg, bg);
+    if (s.attrs & DIM) fg = blend(fg, bg, 0.45f);
+    if (s.attrs & HIDDEN) fg = bg;
+    return {fg, bg, (s.attrs & BOLD) ? 700 : 400, (s.attrs & ITALIC) != 0};
+}
+
+} // namespace
+
+uint32_t Look::resolve(const Color &c, bool fg) const {
+    switch (c.kind) {
+    case Color::Default: return fg ? foreground : background;
+    case Color::Indexed: return indexed256(*this, c.value);
+    case Color::Rgb: return 0xFF000000u | c.value;
+    }
+    return foreground;
+}
+
+std::vector<uint8_t> buildFrame(const Terminal &term, const Look &look, const FrameState &state,
+                                int width, int height) {
+    RcWriter w;
+    w.header(width, height);
+    w.paint(RcWriter::textPaint(look.fontSize));
+    w.typeface(400, false);
+
+    const uint32_t screenBg = term.reverseVideo() ? look.foreground : look.background;
+    w.color(screenBg);
+    w.rect(0, 0, float(width), float(height));
+
+    const int cols = term.cols(), rows = term.rows();
+    const int back = std::min(state.scrolledBack, term.historySize());
+    const bool cursorShown = back == 0 && term.cursorVisible();
+    const bool blockCursor = cursorShown && state.focused && state.cursorOn
+                             && term.cursorShape() == CursorShape::Block;
+    const float cw = look.cellW, chh = look.cellH;
+    const float line = std::max(1.0f, std::round(chh / 18.0f));
+    // Cell edges on whole pixels, so rectangles that meet leave no seam. Text keeps the exact
+    // advance, from the unrounded left edge.
+    auto edge = [&](int x) { return std::round(look.pad + float(x) * cw); };
+
+    std::vector<Resolved> res(static_cast<size_t>(cols));
+    for (int y = 0; y < rows; y++) {
+        const Line &cells = term.visibleLine(y, back);
+        const float top = look.pad + float(y) * chh;
+        for (int x = 0; x < cols; x++) {
+            res[size_t(x)] = resolveCell(cells[size_t(x)], look, term.reverseVideo());
+        }
+        if (blockCursor && y == term.cursorY()) {
+            int x = term.cursorX();
+            if (cells[size_t(x)].width == 0 && x > 0) x--;
+            const int span = cells[size_t(x)].width == 2 ? 2 : 1;
+            for (int k = x; k < std::min(cols, x + span); k++) {
+                res[size_t(k)].bg = look.cursor;
+                res[size_t(k)].fg = screenBg;
+            }
+        }
+
+        // Backgrounds, in runs of one color.
+        for (int x = 0; x < cols;) {
+            const uint32_t bg = res[size_t(x)].bg;
+            int end = x + 1;
+            while (end < cols && res[size_t(end)].bg == bg) end++;
+            if (bg != screenBg) {
+                w.color(bg);
+                w.rect(edge(x), top, edge(end), top + chh);
+            }
+            x = end;
+        }
+
+        // The row's text, once; runs index it in UTF-16 units.
+        std::string text;
+        std::vector<int> at(size_t(cols) + 1, 0); // UTF-16 index of each cell's character
+        int units = 0;
+        for (int x = 0; x < cols; x++) {
+            at[size_t(x)] = units;
+            const Cell &c = cells[size_t(x)];
+            if (c.width == 0) continue;
+            appendUtf8(text, c.ch);
+            units += c.ch > 0xFFFF ? 2 : 1;
+        }
+        at[size_t(cols)] = units;
+        int textId = -1;
+
+        // Text, in runs of one look. Characters other than ASCII are placed one by one, so a
+        // glyph from a fallback font, of its own width, cannot push the rest off the grid.
+        for (int x = 0; x < cols;) {
+            const Cell &c = cells[size_t(x)];
+            const Resolved &r = res[size_t(x)];
+            if (c.width == 0 || c.ch == ' ' || r.fg == r.bg) { x++; continue; }
+            const float left = look.pad + float(x) * cw;
+            if (c.ch >= 0x80) {
+                if (!drawShape(w, c.ch, edge(x), top, edge(x + c.width) - edge(x), chh, r.fg, r.bg)) {
+                    if (textId < 0) textId = w.text(text);
+                    w.color(r.fg);
+                    w.typeface(r.weight, r.italic);
+                    w.textRun(textId, at[size_t(x)], at[size_t(x)] + (c.ch > 0xFFFF ? 2 : 1), left, top + look.baseline);
+                }
+                x += std::max<int>(c.width, 1);
+                continue;
+            }
+            int end = x + 1, lastInk = x;
+            while (end < cols) {
+                const Cell &n = cells[size_t(end)];
+                const Resolved &nr = res[size_t(end)];
+                if (n.ch >= 0x80 || n.width != 1) break;
+                if (n.ch != ' ' && (nr.fg != r.fg || nr.weight != r.weight || nr.italic != r.italic)) break;
+                if (n.ch != ' ') lastInk = end;
+                end++;
+            }
+            if (textId < 0) textId = w.text(text);
+            w.color(r.fg);
+            w.typeface(r.weight, r.italic);
+            w.textRun(textId, at[size_t(x)], at[size_t(lastInk) + 1], left, top + look.baseline);
+            x = lastInk + 1;
+        }
+
+        // Underlines and strikes, in runs.
+        for (int x = 0; x < cols;) {
+            const uint16_t attrs = cells[size_t(x)].style.attrs & (UNDERLINE | STRIKE);
+            const uint32_t fg = res[size_t(x)].fg;
+            int end = x + 1;
+            while (end < cols && (cells[size_t(end)].style.attrs & (UNDERLINE | STRIKE)) == attrs
+                   && res[size_t(end)].fg == fg) end++;
+            if (attrs) {
+                w.color(fg);
+                const float l = edge(x), r = edge(end);
+                if (attrs & UNDERLINE) {
+                    const float uy = std::min(top + look.baseline + line * 2, top + chh - line);
+                    w.rect(l, uy, r, uy + line);
+                }
+                if (attrs & STRIKE) {
+                    const float sy = std::round(top + look.baseline - look.fontSize * 0.3f);
+                    w.rect(l, sy, r, sy + line);
+                }
+            }
+            x = end;
+        }
+    }
+
+    // The cursor when it is not a filled block: a bar, an underline, or an outline when the
+    // window is not focused.
+    if (cursorShown && !blockCursor && (state.cursorOn || !state.focused)) {
+        const float x = edge(term.cursorX()), y = look.pad + float(term.cursorY()) * chh;
+        const float cw = edge(term.cursorX() + 1) - x;
+        const float t = std::max(2.0f, line * 2);
+        w.color(look.cursor);
+        if (!state.focused) {
+            w.rect(x, y, x + cw, y + line);
+            w.rect(x, y + chh - line, x + cw, y + chh);
+            w.rect(x, y, x + line, y + chh);
+            w.rect(x + cw - line, y, x + cw, y + chh);
+        } else if (term.cursorShape() == CursorShape::Bar) {
+            w.rect(x, y, x + t, y + chh);
+        } else if (term.cursorShape() == CursorShape::Underline) {
+            w.rect(x, y + chh - t, x + cw, y + chh);
+        }
+    }
+
+    // Scrolled into the history: a thin bar at the right says where.
+    if (back > 0) {
+        const float total = float(term.historySize() + rows);
+        const float h = float(height) - 2 * look.pad;
+        const float barH = std::max(h * float(rows) / total, 24.0f);
+        const float barTop = look.pad + (h - barH) * float(term.historySize() - back) / float(term.historySize());
+        w.color(0x80FFFFFF & look.foreground);
+        w.rect(float(width) - look.pad * 0.6f, barTop, float(width) - look.pad * 0.2f, barTop + barH);
+    }
+    return w.take();
+}
+
+} // namespace rcterm
