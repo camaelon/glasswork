@@ -23,8 +23,19 @@ build/rcterm --record frames/      # also keep every frame as frames/NNNNNN.rc
 
 Options: `--font-size PT` (13), `--size COLSxROWS` (100x30), `--record DIR`, `--cpu`.
 For testing: `--snapshot FILE --after S` writes the window as a PNG and quits;
-`--type 'TEXT@S'` types TEXT S seconds in (`\n \r \t \e \xNN`). `RCTERM_DEBUG=1` prints each
+`--type 'TEXT@S'` types TEXT S seconds in (`\n \r \t \e \xNN`); `--drag X1,Y1,X2,Y2@S`,
+`--click X,Y,N@S`, `--resize COLSxROWS@S` and `--print-selection@S` script the mouse, the
+window and the selection. `RCTERM_DEBUG=1` prints each
 frame's size and build / load times.
+
+Selection: drag to select, double-click for a word, triple-click for a line (across the rows
+it wraps on); hold Shift when the program has the mouse. Dragging past the top or bottom
+scrolls the history. Cmd-C copies (wrapped rows join into one line, trailing spaces dropped),
+Cmd-A selects everything; typing puts the selection away.
+
+Resizing rewraps: rows the program wrote past the end of are joined back into their lines and
+cut again at the new width, in the history too, and the cursor stays on its character. The
+alternate screen (vim, top…) is the program's to redraw, and is only cut or padded.
 
 Keys: as a terminal's. Cmd-V pastes (bracketed when the program asks), Cmd-+ / Cmd-- / Cmd-0
 change the text size, Shift-Page Up / Down and the wheel scroll back through the history,
@@ -40,6 +51,7 @@ Each frame is one small document (about 6 KB for 100×30 of text), written by `R
 - runs of one look (color, weight, italic) as `DRAW_TEXT_RUN` into the row's text, in Menlo.
   Characters other than ASCII are placed one by one, so a fallback font's glyph keeps to the grid;
 - box drawing (light, heavy, double) and block elements as rectangles, so lines meet across cells;
+- the selection, as a background under the selected cells;
 - underline, strike, the cursor (block, bar, underline, or an outline when the window is not
   focused) and a scroll bar when scrolled back.
 
@@ -55,5 +67,5 @@ cursor keys, bracketed paste, focus events, mouse reporting (1000, 1002, 1003; S
 the legacy encoding), device attributes and cursor-position reports, OSC 0 / 2 titles, wide
 (East Asian, emoji) characters, and 10,000 lines of history. `TERM` is `xterm-256color`.
 
-Not yet: selection and copy, reflow of wrapped lines on resize, combining marks (dropped),
+Not yet: combining marks (dropped), rectangular selection,
 OSC 8 hyperlinks, OSC 52 clipboard, sixel or kitty images.

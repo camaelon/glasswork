@@ -18,6 +18,7 @@ struct Look {
     uint32_t background = 0xFF0F1218;
     uint32_t foreground = 0xFFD6DCE4;
     uint32_t cursor = 0xFFF2C46D;
+    uint32_t selection = 0xFF34507A;
     uint32_t palette[16] = {
         0xFF1C2129, 0xFFE2626B, 0xFF8FC27A, 0xFFE3BE6E, 0xFF62A6E8, 0xFFC584DF, 0xFF4FC1C9, 0xFFC9D0D9,
         0xFF5C6673, 0xFFF0828A, 0xFFAEDB97, 0xFFF2D38E, 0xFF8CC2F5, 0xFFDBA6F0, 0xFF78DCE2, 0xFFF4F6F9,
@@ -29,6 +30,8 @@ struct FrameState {
     int scrolledBack = 0; // lines of history shown above the screen
     bool focused = true;
     bool cursorOn = true; // the blink phase
+    bool selected = false; // a selection, from selFrom to selTo (inclusive, in reading order)
+    TextPos selFrom, selTo;
 };
 
 /** The document for the screen as it is now, sized width × height pixels. */

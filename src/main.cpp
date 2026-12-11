@@ -11,7 +11,8 @@
 //   --snapshot FILE       write the window to FILE (PNG) and quit, after --after S seconds (3)
 //   --type TEXT@S         type TEXT S seconds in (\n, \r, \e, \t and \xNN understood); repeatable
 //
-// Keys: as a terminal's. Cmd-V pastes, Cmd-+ / Cmd-- / Cmd-0 change the text size, Shift-Page
+// Keys: as a terminal's. Drag to select (double-click a word, triple-click a line; Shift when
+// the program has the mouse), Cmd-C copies, Cmd-A selects all, Cmd-V pastes, Cmd-+ / Cmd-- / Cmd-0 change the text size, Shift-Page
 // Up / Down and the wheel scroll back, Cmd-Q quits.
 
 #include "frame.h"
@@ -164,8 +165,13 @@ bool saveSnapshot(const std::string &path) {
 
 // ── Input to the program ─────────────────────────────────────────────────────────────────
 
+void clearSelection();
+void copySelection();
+void selectAll();
+
 void send(const std::string &s) {
     if (s.empty()) return;
+    clearSelection(); // typing puts the selection away, as in Terminal
     if (frameState.scrolledBack) {
         frameState.scrolledBack = 0;
         dirty = true;
@@ -207,6 +213,8 @@ void setPointSize(float pt) {
     int fw, fh, cols, rows;
     glfwGetFramebufferSize(window, &fw, &fh);
     gridFor(fw, fh, cols, rows);
+    clearSelection();
+    frameState.scrolledBack = 0;
     term->resize(cols, rows);
     pty.resize(cols, rows, fw, fh);
     dirty = true;
@@ -227,6 +235,8 @@ void onKey(GLFWwindow *, int key, int, int action, int mods) {
         switch (key) {
         case GLFW_KEY_Q: case GLFW_KEY_W: glfwSetWindowShouldClose(window, GLFW_TRUE); break;
         case GLFW_KEY_V: paste(); break;
+        case GLFW_KEY_C: copySelection(); break;
+        case GLFW_KEY_A: selectAll(); break;
         case GLFW_KEY_EQUAL: case GLFW_KEY_KP_ADD: setPointSize(pointSize + 1); break;
         case GLFW_KEY_MINUS: case GLFW_KEY_KP_SUBTRACT: setPointSize(pointSize - 1); break;
         case GLFW_KEY_0: setPointSize(13); break;
@@ -309,6 +319,78 @@ void cellAt(double x, double y, int &col, int &row) {
     row = std::clamp(int((float(y) * sy - look.pad) / look.cellH), 0, term->rows() - 1) + 1;
 }
 
+// ── Selection ────────────────────────────────────────────────────────────────────────────
+
+struct Selection {
+    bool dragging = false;
+    int clicks = 0;          // 1 by character, 2 by word, 3 by line
+    double lastClickAt = -1;
+    TextPos anchor, anchorFrom, anchorTo; // where it began, and the word or line there
+} sel;
+
+/** The cell under window point (x, y), as a position in the history and screen. */
+TextPos posAt(double x, double y) {
+    float sx = 1, sy = 1;
+    glfwGetWindowContentScale(window, &sx, &sy);
+    const int col = std::clamp(int(std::floor((float(x) * sx - look.pad) / look.cellW)), 0, term->cols() - 1);
+    const int row = std::clamp(int(std::floor((float(y) * sy - look.pad) / look.cellH)), 0, term->rows() - 1);
+    return {term->lineOfRow(row, frameState.scrolledBack), col};
+}
+
+void clearSelection() {
+    if (!frameState.selected && !sel.dragging) return;
+    frameState.selected = false;
+    sel.dragging = false;
+    dirty = true;
+}
+
+void unitAt(TextPos p, TextPos &from, TextPos &to) {
+    if (sel.clicks == 2) term->wordAt(p, from, to);
+    else if (sel.clicks == 3) term->lineAround(p, from, to);
+    else from = to = p;
+}
+
+/** The selection from its anchor to p, by the unit the clicks chose. */
+void extendSelection(TextPos p) {
+    if (sel.clicks == 1) {
+        if (p == sel.anchor && !frameState.selected) return; // no further than a click yet
+        frameState.selFrom = std::min(sel.anchor, p);
+        frameState.selTo = std::max(sel.anchor, p);
+    } else {
+        TextPos from, to;
+        unitAt(p, from, to);
+        frameState.selFrom = std::min(sel.anchorFrom, from);
+        frameState.selTo = std::max(sel.anchorTo, to);
+    }
+    frameState.selected = true;
+    dirty = true;
+}
+
+void startSelection(TextPos p) {
+    const double now = glfwGetTime();
+    sel.clicks = (now - sel.lastClickAt < 0.4 && p == sel.anchor) ? sel.clicks % 3 + 1 : 1;
+    sel.lastClickAt = now;
+    sel.anchor = p;
+    sel.dragging = true;
+    frameState.selected = false;
+    unitAt(p, sel.anchorFrom, sel.anchorTo);
+    if (sel.clicks > 1) extendSelection(p);
+    dirty = true;
+}
+
+void copySelection() {
+    if (!frameState.selected) return;
+    const std::string text = term->text(frameState.selFrom, frameState.selTo);
+    if (!text.empty()) glfwSetClipboardString(window, text.c_str());
+}
+
+void selectAll() {
+    frameState.selFrom = {term->firstLine(), 0};
+    frameState.selTo = {term->endLine() - 1, term->cols() - 1};
+    frameState.selected = true;
+    dirty = true;
+}
+
 void reportMouse(int button, bool press, int mods, bool motion) {
     int col, row;
     cellAt(mouseX, mouseY, col, row);
@@ -329,6 +411,13 @@ void onMouseButton(GLFWwindow *, int button, int action, int mods) {
     if (button > 2) return;
     const int xb = button == GLFW_MOUSE_BUTTON_LEFT ? 0 : button == GLFW_MOUSE_BUTTON_MIDDLE ? 1 : 2;
     mouseHeld[xb] = action == GLFW_PRESS;
+    // The program has the mouse when it asks for it, unless Shift is held: then it selects.
+    const bool selecting = sel.dragging || !term->mouseMode() || (mods & GLFW_MOD_SHIFT);
+    if (xb == 0 && selecting) {
+        if (action == GLFW_PRESS) startSelection(posAt(mouseX, mouseY));
+        else sel.dragging = false;
+        return;
+    }
     if (term->mouseMode()) reportMouse(xb, action == GLFW_PRESS, mods, false);
 }
 
@@ -338,6 +427,15 @@ void onCursor(GLFWwindow *, double x, double y) {
     mouseX = x;
     mouseY = y;
     cellAt(x, y, c1, r1);
+    if (sel.dragging) {
+        // Past the top or bottom of the window, the history scrolls under the selection.
+        int w, h;
+        glfwGetWindowSize(window, &w, &h);
+        if (y < 0) scrollBack(1);
+        else if (y > h) scrollBack(-1);
+        extendSelection(posAt(x, y));
+        return;
+    }
     if (c0 == c1 && r0 == r1) return;
     const int mode = term->mouseMode();
     const int held = mouseHeld[0] ? 0 : mouseHeld[1] ? 1 : mouseHeld[2] ? 2 : -1;
@@ -370,6 +468,10 @@ void onFramebufferSize(GLFWwindow *, int w, int h) {
     if (w <= 0 || h <= 0) return;
     int cols, rows;
     gridFor(w, h, cols, rows);
+    if (cols != term->cols() || rows != term->rows()) {
+        clearSelection(); // the text moves when it rewraps
+        frameState.scrolledBack = 0;
+    }
     term->resize(cols, rows);
     pty.resize(cols, rows, w, h);
     g.backend->onFramebufferResize(w, h);
@@ -406,6 +508,10 @@ int main(int argc, char **argv) {
     double snapshotAfter = 3;
     struct Typed { std::string text; double at; bool done = false; };
     std::vector<Typed> typed;
+    // Scripted actions for testing: --drag X1,Y1,X2,Y2@S (window points), --click X,Y,N@S (N
+    // clicks), --resize COLSxROWS@S, --print-selection@S (to stderr).
+    struct Action { char kind; float a = 0, b = 0, c = 0, d = 0; double at; bool done = false; };
+    std::vector<Action> actions;
     std::vector<std::string> program;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
@@ -422,6 +528,19 @@ int main(int argc, char **argv) {
             const std::string v = next();
             const size_t at = v.rfind('@');
             if (at != std::string::npos) typed.push_back({unescape(v.substr(0, at)), std::stod(v.substr(at + 1))});
+        } else if (a == "--drag") {
+            Action x{'d'};
+            if (sscanf(next().c_str(), "%f,%f,%f,%f@%lf", &x.a, &x.b, &x.c, &x.d, &x.at) == 5) actions.push_back(x);
+        } else if (a == "--click") {
+            Action x{'c'};
+            if (sscanf(next().c_str(), "%f,%f,%f@%lf", &x.a, &x.b, &x.c, &x.at) == 4) actions.push_back(x);
+        } else if (a == "--resize") {
+            Action x{'r'};
+            if (sscanf(next().c_str(), "%fx%f@%lf", &x.a, &x.b, &x.at) == 3) actions.push_back(x);
+        } else if (a.rfind("--print-selection@", 0) == 0) {
+            Action x{'p'};
+            x.at = std::stod(a.substr(18));
+            actions.push_back(x);
         } else {
             std::cerr << "usage: rcterm [--font-size PT] [--size COLSxROWS] [--record DIR] [--cpu]\n"
                          "              [--snapshot FILE [--after S]] [--type TEXT@S] [-- program args…]\n";
@@ -511,12 +630,38 @@ int main(int argc, char **argv) {
             blinkAt = glfwGetTime() + 0.6;
         }
         if (ended && input.empty()) break;
+        static bool wasAlt = false;
+        if (terminal.altScreen() != wasAlt) {
+            wasAlt = terminal.altScreen();
+            clearSelection();
+        }
 
         const double t = glfwGetTime();
         for (auto &k : typed) {
             if (!k.done && t - start >= k.at) {
                 k.done = true;
                 send(k.text);
+            }
+        }
+        for (auto &k : actions) {
+            if (k.done || t - start < k.at) continue;
+            k.done = true;
+            if (k.kind == 'd') {
+                onCursor(window, k.a, k.b);
+                onMouseButton(window, GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS, 0);
+                for (int i = 1; i <= 10; i++) onCursor(window, k.a + (k.c - k.a) * i / 10, k.b + (k.d - k.b) * i / 10);
+                onMouseButton(window, GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE, 0);
+            } else if (k.kind == 'c') {
+                onCursor(window, k.a, k.b);
+                for (int i = 0; i < int(k.c); i++) {
+                    onMouseButton(window, GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS, 0);
+                    onMouseButton(window, GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE, 0);
+                }
+            } else if (k.kind == 'r') {
+                glfwSetWindowSize(window, int(std::ceil((k.a * look.cellW + 2 * look.pad) / pixelScale)),
+                                  int(std::ceil((k.b * look.cellH + 2 * look.pad) / pixelScale)));
+            } else if (k.kind == 'p') {
+                std::cerr << "selection: " << (frameState.selected ? "[" + terminal.text(frameState.selFrom, frameState.selTo) + "]" : "none") << "\n";
             }
         }
         if (t >= blinkAt) {

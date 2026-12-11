@@ -216,6 +216,18 @@ std::vector<uint8_t> buildFrame(const Terminal &term, const Look &look, const Fr
         for (int x = 0; x < cols; x++) {
             res[size_t(x)] = resolveCell(cells[size_t(x)], look, term.reverseVideo());
         }
+        if (state.selected) {
+            const int64_t n = term.lineOfRow(y, back);
+            if (n >= state.selFrom.line && n <= state.selTo.line) {
+                const int from = n == state.selFrom.line ? state.selFrom.col : 0;
+                const int to = n == state.selTo.line ? state.selTo.col : cols - 1;
+                for (int x = std::max(from, 0); x <= std::min(to, cols - 1); x++) {
+                    Resolved &r = res[size_t(x)];
+                    if (r.fg == r.bg) r.fg = look.foreground; // hidden text shows when selected
+                    r.bg = look.selection;
+                }
+            }
+        }
         if (blockCursor && y == term.cursorY()) {
             int x = term.cursorX();
             if (cells[size_t(x)].width == 0 && x > 0) x--;

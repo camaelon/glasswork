@@ -1,6 +1,7 @@
 #include "terminal.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 
 namespace rcterm {
@@ -72,6 +73,7 @@ Terminal::Terminal(int cols, int rows) : cols_(std::max(cols, 1)), rows_(std::ma
 void Terminal::reset() {
     lines_.assign(size_t(rows_), blankLine());
     altLines_.assign(size_t(rows_), blankLine());
+    dropped_ += int64_t(history_.size());
     history_.clear();
     alt_ = false;
     cx_ = cy_ = 0;
@@ -109,32 +111,143 @@ const Line &Terminal::visibleLine(int y, int scrolledBack) const {
     return lines_[size_t(y - scrolledBack)];
 }
 
+namespace {
+
+/** A cell nothing was written to: a space with no background or decoration. */
+bool emptyCell(const Cell &c) {
+    return c.ch == ' ' && c.style.bg.kind == Color::Default && !(c.style.attrs & (INVERSE | UNDERLINE | STRIKE));
+}
+
+bool emptyLine(const Line &l) {
+    for (const Cell &c : l) if (!emptyCell(c)) return false;
+    return true;
+}
+
+} // namespace
+
+void Terminal::trimHistory() {
+    while (history_.size() > historyLimit_) {
+        history_.pop_front();
+        dropped_++;
+    }
+}
+
+/**
+ * The main screen and its history at a new width: rows the program wrote past the end of are
+ * joined back into their lines and cut again at the new width, so text wraps where it now ends.
+ */
+void Terminal::reflow(int cols, int rows) {
+    Saved &cursor = saved_;
+    int &cx = alt_ ? cursor.x : cx_;
+    int &cy = alt_ ? cursor.y : cy_;
+
+    // The lines, joined: the history, then the screen down to the cursor or the last row used.
+    int lastUsed = cy;
+    for (int y = rows_ - 1; y > cy; y--) {
+        if (!emptyLine(lines_[size_t(y)])) { lastUsed = y; break; }
+    }
+    std::vector<Line> logical;
+    Line acc;
+    size_t cursorLine = 0, cursorOffset = 0;
+    auto take = [&](Line &l, bool cursorRow) {
+        if (cursorRow) {
+            cursorLine = logical.size();
+            cursorOffset = acc.size() + size_t(cx);
+        }
+        const bool wrapped = l.wrapped;
+        if (!wrapped) while (!l.empty() && emptyCell(l.back())) l.pop_back();
+        acc.insert(acc.end(), l.begin(), l.end());
+        if (!wrapped) {
+            logical.push_back(std::move(acc));
+            acc = Line();
+        }
+    };
+    for (auto &l : history_) take(l, false);
+    for (int y = 0; y <= lastUsed; y++) take(lines_[size_t(y)], y == cy);
+    if (!acc.empty()) logical.push_back(std::move(acc));
+
+    // Cut again at the new width; a wide character that does not fit goes to the next row.
+    std::vector<Line> out;
+    int newCx = 0, newCy = 0;
+    for (size_t i = 0; i < logical.size(); i++) {
+        const Line &l = logical[i];
+        const bool hasCursor = i == cursorLine;
+        size_t pos = 0;
+        do {
+            Line row;
+            row.reserve(size_t(cols));
+            while (pos < l.size() && int(row.size()) < cols) {
+                const Cell &c = l[pos];
+                if (c.width == 0 && row.empty()) { pos++; continue; } // half a character cut off
+                const int w = c.width == 2 ? 2 : 1;
+                if (int(row.size()) + w > cols) {
+                    if (row.empty()) { pos += size_t(w); row.push_back(Cell{}); } // cannot fit at all
+                    break;
+                }
+                if (hasCursor && pos == cursorOffset) { newCy = int(out.size()); newCx = int(row.size()); }
+                row.push_back(c);
+                if (w == 2 && pos + 1 < l.size()) row.push_back(l[pos + 1]);
+                pos += size_t(w);
+            }
+            if (hasCursor && cursorOffset >= l.size() && pos >= l.size()) {
+                // Past the text (after a prompt, say): as far past the end as it was.
+                newCy = int(out.size());
+                newCx = std::min(int(row.size() + (cursorOffset - l.size())), cols - 1);
+            }
+            row.wrapped = pos < l.size();
+            row.resize(size_t(cols), Cell{});
+            out.push_back(std::move(row));
+        } while (pos < l.size());
+    }
+    if (out.empty()) out.push_back(Line(size_t(cols), Cell{}));
+
+    // The last rows are the screen; the cursor's row must be one of them.
+    while (int(out.size()) > rows && newCy < int(out.size()) - rows && emptyLine(out.back())) out.pop_back();
+    const size_t inHistory = out.size() > size_t(rows) ? out.size() - size_t(rows) : 0;
+    history_.assign(std::make_move_iterator(out.begin()), std::make_move_iterator(out.begin() + long(inHistory)));
+    lines_.assign(std::make_move_iterator(out.begin() + long(inHistory)), std::make_move_iterator(out.end()));
+    while (int(lines_.size()) < rows) lines_.push_back(Line(size_t(cols), Cell{}));
+    trimHistory();
+    cy = std::clamp(newCy - int(inHistory), 0, rows - 1);
+    cx = std::clamp(newCx, 0, cols - 1);
+}
+
 void Terminal::resize(int cols, int rows) {
     cols = std::max(cols, 1);
     rows = std::max(rows, 1);
     if (cols == cols_ && rows == rows_) return;
-    auto fit = [&](std::vector<Line> &lines, bool keepBottom, std::deque<Line> *history) {
-        // Rows taken away come off the top when the cursor would fall off, into the history.
-        while (int(lines.size()) > rows) {
-            if (keepBottom && cy_ >= rows) {
-                if (history) history->push_back(lines.front());
-                lines.erase(lines.begin());
-                cy_--;
+
+    if (cols != cols_) {
+        reflow(cols, rows);
+    } else {
+        // Same width: rows taken away come off the top into the history when the cursor
+        // would fall off, else off the bottom; rows added are blank.
+        int &cy = alt_ ? saved_.y : cy_;
+        while (int(lines_.size()) > rows) {
+            if (cy >= rows) {
+                history_.push_back(std::move(lines_.front()));
+                lines_.erase(lines_.begin());
+                cy--;
             } else {
-                lines.pop_back();
+                lines_.pop_back();
             }
         }
-        for (auto &l : lines) l.resize(size_t(cols), Cell{});
-        while (int(lines.size()) < rows) lines.push_back(Line(size_t(cols), Cell{}));
-    };
-    for (auto &l : history_) l.resize(size_t(cols), Cell{});
-    const int cy = cy_;
-    fit(lines_, !alt_, &history_);
-    const int mainCy = cy_;
-    cy_ = cy;
-    fit(altLines_, alt_, nullptr);
-    if (!alt_) cy_ = mainCy;
-    while (history_.size() > historyLimit_) history_.pop_front();
+        while (int(lines_.size()) < rows) lines_.push_back(Line(size_t(cols), Cell{}));
+        trimHistory();
+    }
+
+    // The alternate screen is the program's to redraw: cut or padded, and the cursor kept on it.
+    if (alt_) {
+        while (int(altLines_.size()) > rows) {
+            if (cy_ >= rows) { altLines_.erase(altLines_.begin()); cy_--; }
+            else altLines_.pop_back();
+        }
+    } else {
+        altLines_.resize(size_t(std::min<int>(int(altLines_.size()), rows)));
+    }
+    for (auto &l : altLines_) { l.resize(size_t(cols), Cell{}); l.wrapped = false; }
+    while (int(altLines_.size()) < rows) altLines_.push_back(Line(size_t(cols), Cell{}));
+
     cols_ = cols;
     rows_ = rows;
     top_ = 0;
@@ -143,7 +256,110 @@ void Terminal::resize(int cols, int rows) {
     for (int x = 8; x < cols_; x += 8) tabs_[size_t(x)] = true;
     pendingWrap_ = false;
     clampCursor();
+    savedAlt_.x = std::min(savedAlt_.x, cols_ - 1);
+    savedAlt_.y = std::min(savedAlt_.y, rows_ - 1);
+    saved_.x = std::min(saved_.x, cols_ - 1);
+    saved_.y = std::min(saved_.y, rows_ - 1);
     changed();
+}
+
+// ── Text ─────────────────────────────────────────────────────────────────────────────────
+
+const Line *Terminal::lineAt(int64_t line) const {
+    const int64_t i = line - firstLine();
+    if (i < 0) return nullptr;
+    if (i < historySize()) return &history_[size_t(i)];
+    const int64_t y = i - historySize();
+    return y < rows_ ? &screen()[size_t(y)] : nullptr;
+}
+
+std::string Terminal::text(TextPos a, TextPos b) const {
+    if (b < a) std::swap(a, b);
+    std::string out;
+    for (int64_t n = a.line; n <= b.line; n++) {
+        const Line *l = lineAt(n);
+        if (!l) continue;
+        const int from = n == a.line ? a.col : 0;
+        const int to = n == b.line ? std::min(b.col, int(l->size()) - 1) : int(l->size()) - 1;
+        std::string row;
+        int lastInk = -1;
+        for (int x = from; x <= to; x++) {
+            const Cell &c = (*l)[size_t(x)];
+            if (c.width == 0) continue;
+            const char32_t ch = c.ch;
+            if (ch < 0x80) row += char(ch);
+            else if (ch < 0x800) { row += char(0xC0 | (ch >> 6)); row += char(0x80 | (ch & 0x3F)); }
+            else if (ch < 0x10000) { row += char(0xE0 | (ch >> 12)); row += char(0x80 | ((ch >> 6) & 0x3F)); row += char(0x80 | (ch & 0x3F)); }
+            else { row += char(0xF0 | (ch >> 18)); row += char(0x80 | ((ch >> 12) & 0x3F)); row += char(0x80 | ((ch >> 6) & 0x3F)); row += char(0x80 | (ch & 0x3F)); }
+            if (ch != ' ') lastInk = int(row.size());
+        }
+        const bool runsOn = l->wrapped && n < b.line;
+        if (!runsOn) row.resize(size_t(std::max(lastInk, 0))); // trailing spaces are not text
+        out += row;
+        if (n < b.line && !runsOn) out += '\n';
+    }
+    return out;
+}
+
+namespace {
+bool wordChar(char32_t c) {
+    if (c >= 0x80) return c != 0x3000 && charWidth(c) > 0; // letters of other scripts
+    return std::isalnum(int(c)) || std::strchr("_-./~:@%+#=?&", int(c));
+}
+}
+
+void Terminal::wordAt(TextPos p, TextPos &from, TextPos &to) const {
+    from = to = p;
+    const Line *l = lineAt(p.line);
+    if (!l || p.col >= int(l->size())) return;
+    auto at = [&](TextPos q) -> const Cell * {
+        const Line *line = lineAt(q.line);
+        return line && q.col >= 0 && q.col < int(line->size()) ? &(*line)[size_t(q.col)] : nullptr;
+    };
+    const Cell *here = at(p);
+    const bool word = here && wordChar(here->ch);
+    auto same = [&](const Cell *c) {
+        if (!c) return false;
+        if (c->width == 0) return true;
+        return word ? wordChar(c->ch) : (c->ch == here->ch);
+    };
+    // Back, across rows that wrapped into this one.
+    while (true) {
+        TextPos q = from;
+        if (q.col > 0) q.col--;
+        else {
+            const Line *prev = lineAt(q.line - 1);
+            if (!prev || !prev->wrapped) break;
+            q = {q.line - 1, int(prev->size()) - 1};
+        }
+        if (!same(at(q))) break;
+        from = q;
+    }
+    while (true) {
+        TextPos q = to;
+        const Line *line = lineAt(q.line);
+        if (q.col + 1 < int(line->size())) q.col++;
+        else {
+            if (!line->wrapped || !lineAt(q.line + 1)) break;
+            q = {q.line + 1, 0};
+        }
+        if (!same(at(q))) break;
+        to = q;
+    }
+}
+
+void Terminal::lineAround(TextPos p, TextPos &from, TextPos &to) const {
+    from = {p.line, 0};
+    while (const Line *prev = lineAt(from.line - 1)) {
+        if (!prev->wrapped) break;
+        from.line--;
+    }
+    to = p;
+    while (const Line *l = lineAt(to.line)) {
+        if (!l->wrapped || !lineAt(to.line + 1)) break;
+        to.line++;
+    }
+    to.col = cols_ - 1;
 }
 
 // ── Input ────────────────────────────────────────────────────────────────────────────────
@@ -293,6 +509,7 @@ void Terminal::put(char32_t c) {
         return;
     }
     if (pendingWrap_ && autowrap_) {
+        scr[size_t(cy_)].wrapped = true;
         cx_ = 0;
         index();
     }
@@ -300,6 +517,7 @@ void Terminal::put(char32_t c) {
     if (w == 2 && cx_ == cols_ - 1) { // a wide character does not fit: it goes on the next line
         if (autowrap_) {
             scr[size_t(cy_)][size_t(cx_)] = blank();
+            scr[size_t(cy_)].wrapped = true;
             cx_ = 0;
             index();
         } else {
@@ -343,7 +561,7 @@ void Terminal::scrollUp(int top, int bottom, int n) {
     for (int i = 0; i < n; i++) {
         if (!alt_ && top == 0) {
             history_.push_back(std::move(scr[size_t(top)]));
-            if (history_.size() > historyLimit_) history_.pop_front();
+            trimHistory();
         }
         scr.erase(scr.begin() + top);
         scr.insert(scr.begin() + bottom, blankLine());
@@ -412,6 +630,7 @@ void Terminal::eraseInDisplay(int mode) {
     } else if (mode == 2) {
         for (auto &l : scr) l = blankLine();
     } else if (mode == 3 && !alt_) {
+        dropped_ += int64_t(history_.size());
         history_.clear();
     }
 }

@@ -36,7 +36,19 @@ struct Cell {
     uint8_t width = 1; // 2 for the first half of a wide character, 0 for its second half
 };
 
-using Line = std::vector<Cell>;
+/** A row of cells, and whether it runs on into the next row (the program wrote past its end). */
+struct Line : std::vector<Cell> {
+    using std::vector<Cell>::vector;
+    bool wrapped = false;
+};
+
+/** A cell anywhere in the history and the screen: line numbers keep counting as lines scroll. */
+struct TextPos {
+    int64_t line = 0;
+    int col = 0;
+    bool operator<(const TextPos &o) const { return line < o.line || (line == o.line && col < o.col); }
+    bool operator==(const TextPos &o) const { return line == o.line && col == o.col; }
+};
 
 enum class CursorShape { Block, Underline, Bar };
 
@@ -54,6 +66,21 @@ public:
     /** Row y of what is shown, `scrolledBack` lines up into the history (main screen only). */
     const Line &visibleLine(int y, int scrolledBack) const;
     int historySize() const { return alt_ ? 0 : int(history_.size()); }
+
+    // Lines by absolute number: the history's first line is firstLine(), the screen's first
+    // row is firstLine() + historySize(). Numbers stay with their lines as they scroll.
+    int64_t firstLine() const { return alt_ ? 0 : dropped_; }
+    int64_t endLine() const { return firstLine() + historySize() + rows_; }
+    const Line *lineAt(int64_t line) const;
+    /** The absolute number of row y as shown, `scrolledBack` lines into the history. */
+    int64_t lineOfRow(int y, int scrolledBack) const { return firstLine() + historySize() - scrolledBack + y; }
+
+    /** The text from a to b (inclusive, in reading order), wrapped rows joined, others ended by \n. */
+    std::string text(TextPos a, TextPos b) const;
+    /** The word around p (letters, digits and _-./~:@%+), as its first and last cell. */
+    void wordAt(TextPos p, TextPos &from, TextPos &to) const;
+    /** The line around p, across the rows it wraps on. */
+    void lineAround(TextPos p, TextPos &from, TextPos &to) const;
 
     int cursorX() const { return cx_; }
     int cursorY() const { return cy_; }
@@ -126,6 +153,9 @@ private:
     std::vector<Line> lines_, altLines_;
     std::deque<Line> history_;
     size_t historyLimit_ = 10000;
+    int64_t dropped_ = 0; // lines let go off the history's top
+    void trimHistory();
+    void reflow(int cols, int rows);
     bool alt_ = false;
 
     int cx_ = 0, cy_ = 0;
