@@ -26,7 +26,9 @@ For testing: `--snapshot FILE --after S` writes the window as a PNG and quits;
 `--type 'TEXT@S'` types TEXT S seconds in (`\n \r \t \e \xNN`); `--drag X1,Y1,X2,Y2@S`,
 `--click X,Y,N@S`, `--resize COLSxROWS@S` and `--print-selection@S` script the mouse, the
 window and the selection. `RCTERM_DEBUG=1` prints each
-frame's size and build / load times.
+frame's size and build / load times. `--bench N --after S` waits S seconds, then times
+each stage of making a frame (parse output, build, engine parse and setup, paint, present)
+N times, prints mean / median / p95 / best and quits.
 
 Selection: drag to select, double-click for a word, triple-click for a line (across the rows
 it wraps on); hold Shift when the program has the mouse. Dragging past the top or bottom

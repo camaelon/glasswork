@@ -42,6 +42,7 @@
 
 #include <poll.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -151,6 +152,79 @@ void buildAndPlay() {
     const auto t2 = std::chrono::steady_clock::now();
     buildMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
     loadMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
+}
+
+int benchRuns = 0;       // --bench N: time each stage of a screen N times, then quit
+std::string allInput;    // everything the program wrote, for the parser's timing
+
+/** Times fn n times; prints the mean, median, 95th percentile and best, in milliseconds. */
+template <class F>
+void timeStage(const char *name, int n, F fn) {
+    std::vector<double> ms;
+    ms.reserve(size_t(n));
+    for (int i = 0; i < n; i++) {
+        const auto t0 = std::chrono::steady_clock::now();
+        fn();
+        ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    }
+    std::vector<double> sorted = ms;
+    std::sort(sorted.begin(), sorted.end());
+    double sum = 0;
+    for (double v : ms) sum += v;
+    std::fprintf(stderr, "  %-28s mean %8.3f  median %8.3f  p95 %8.3f  best %8.3f ms\n", name, sum / n,
+                 sorted[sorted.size() / 2], sorted[size_t(double(sorted.size()) * 0.95)], sorted.front());
+}
+
+void bench(Terminal &terminal, int n) {
+    int fw, fh;
+    glfwGetFramebufferSize(window, &fw, &fh);
+    frameState.cursorOn = true;
+    std::vector<uint8_t> bytes = buildFrame(terminal, look, frameState, fw, fh);
+    size_t textRuns = 0, rects = 0, paints = 0, texts = 0;
+    {
+        // Count the operations (the opcode byte of each; sizes as RcWriter writes them).
+        size_t i = 0;
+        while (i < bytes.size()) {
+            const int op = bytes[i++];
+            auto i32 = [&](size_t at) { return int32_t(uint32_t(bytes[at]) << 24 | uint32_t(bytes[at + 1]) << 16 | uint32_t(bytes[at + 2]) << 8 | bytes[at + 3]); };
+            if (op == 0) { i += 12; const int tags = i32(i); i += 4 + size_t(tags) * 8; }
+            else if (op == 102) { texts++; i += 4; i += 4 + size_t(i32(i)); }
+            else if (op == 40) { paints++; i += 4 + 4 * size_t(i32(i)); }
+            else if (op == 42) { rects++; i += 16; }
+            else if (op == 43) { textRuns++; i += 29; }
+            else break;
+        }
+    }
+    std::fprintf(stderr, "screen %dx%d at %dx%d px: %zu bytes, %zu texts, %zu text runs, %zu rects, %zu paint changes\n",
+                 terminal.cols(), terminal.rows(), fw, fh, bytes.size(), texts, textRuns, rects, paints);
+
+    std::fprintf(stderr, "  program output: %zu bytes\n", allInput.size());
+    if (!allInput.empty()) {
+        timeStage("parse output (Terminal)", n, [&] {
+            Terminal t(terminal.cols(), terminal.rows());
+            t.feed(allInput.data(), allInput.size());
+        });
+    }
+    timeStage("build document (buildFrame)", n, [&] { bytes = buildFrame(terminal, look, frameState, fw, fh); });
+    timeStage("engine: parse document", n, [&] {
+        rccore::CoreDocument doc;
+        rccore::WireBuffer buffer(bytes.data(), bytes.size());
+        doc.initFromBuffer(buffer);
+    });
+    timeStage("engine: parse + context", n, [&] { play(bytes); });
+    ensureSurface(fw, fh);
+    timeStage("engine: paint", n, [&] { renderFrame(0); });
+    timeStage("paint + present + swap", n, [&] {
+        renderFrame(0);
+        g.backend->present();
+        glfwSwapBuffers(window);
+    });
+    timeStage("whole frame", n, [&] {
+        buildAndPlay();
+        renderFrame(0);
+        g.backend->present();
+        glfwSwapBuffers(window);
+    });
 }
 
 bool saveSnapshot(const std::string &path) {
@@ -524,6 +598,7 @@ int main(int argc, char **argv) {
         else if (a == "--cpu") cpu = true;
         else if (a == "--snapshot") snapshot = next();
         else if (a == "--after") snapshotAfter = std::stod(next());
+        else if (a == "--bench") benchRuns = std::stoi(next());
         else if (a == "--type") {
             const std::string v = next();
             const size_t at = v.rfind('@');
@@ -626,6 +701,7 @@ int main(int argc, char **argv) {
         }
         if (!input.empty()) {
             terminal.feed(input.data(), input.size());
+            if (benchRuns) allInput += input;
             frameState.cursorOn = true;
             blinkAt = glfwGetTime() + 0.6;
         }
@@ -670,6 +746,10 @@ int main(int argc, char **argv) {
                 frameState.cursorOn = !frameState.cursorOn;
                 dirty = true;
             }
+        }
+        if (benchRuns && t - start >= snapshotAfter) {
+            bench(terminal, benchRuns);
+            break;
         }
         const bool snapshotDue = !snapshot.empty() && t - start >= snapshotAfter;
         if (snapshotDue) frameState.cursorOn = true;
