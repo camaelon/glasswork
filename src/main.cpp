@@ -10,6 +10,7 @@
 //   --cpu                 software rendering
 //   --snapshot FILE       write the window to FILE (PNG) and quit, after --after S seconds (3)
 //   --type TEXT@S         type TEXT S seconds in (\n, \r, \e, \t and \xNN understood); repeatable
+//   --space HOST:PORT     no window: show the screens in an rcspace (and take its input)
 //
 // Keys: as a terminal's. Drag to select (double-click a word, triple-click a line; Shift when
 // the program has the mouse), Cmd-C copies, Cmd-A selects all, Cmd-V pastes, Cmd-+ / Cmd-- / Cmd-0 change the text size, Shift-Page
@@ -40,7 +41,14 @@
 
 #include <GLFW/glfw3.h>
 
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
+#include <csignal>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -59,7 +67,7 @@ using namespace rcplayer;
 
 namespace {
 
-GLFWwindow *window = nullptr;
+GLFWwindow *window = nullptr; // none in an rcspace
 Pty pty;
 Terminal *term = nullptr;
 Look look;
@@ -79,6 +87,7 @@ double buildMs = 0, loadMs = 0;
 bool dirty = true;            // the screen changed: a new document is due
 double blinkAt = 0;           // when the cursor blinks next
 bool mouseHeld[3] = {};
+bool ctrlHeld = false;
 double mouseX = 0, mouseY = 0;
 double wheelRest = 0;         // scroll amounts below a line, kept for the next event
 
@@ -114,6 +123,83 @@ void gridFor(int widthPx, int heightPx, int &cols, int &rows) {
     rows = std::max(1, int((float(heightPx) - 2 * look.pad) / look.cellH));
 }
 
+// ── The host: a window of our own, or a panel of an rcspace ─────────────────────────────
+
+int spaceFd = -1;             // the connection to the space, in --space
+int spaceW = 0, spaceH = 0;   // the panel's size there, pixels
+std::mutex spaceLock;
+
+double now() {
+    static const auto start = std::chrono::steady_clock::now();
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
+
+/** Sends one frame of rcspace's protocol (type:u8 length:i32 payload, big-endian). */
+void spaceSend(uint8_t type, const std::vector<uint8_t> &payload) {
+    if (spaceFd < 0) return;
+    std::vector<uint8_t> b;
+    b.reserve(payload.size() + 5);
+    const uint32_t n = uint32_t(payload.size());
+    b.insert(b.end(), {type, uint8_t(n >> 24), uint8_t(n >> 16), uint8_t(n >> 8), uint8_t(n)});
+    b.insert(b.end(), payload.begin(), payload.end());
+    std::lock_guard<std::mutex> lock(spaceLock);
+    size_t at = 0;
+    while (at < b.size()) {
+        const ssize_t w = ::send(spaceFd, b.data() + at, b.size() - at, 0);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            ended = true;
+            return;
+        }
+        at += size_t(w);
+    }
+}
+
+void putI32(std::vector<uint8_t> &b, int32_t v) {
+    const uint32_t u = uint32_t(v);
+    b.insert(b.end(), {uint8_t(u >> 24), uint8_t(u >> 16), uint8_t(u >> 8), uint8_t(u)});
+}
+
+void putStr(std::vector<uint8_t> &b, const std::string &s) {
+    putI32(b, int32_t(s.size()));
+    b.insert(b.end(), s.begin(), s.end());
+}
+
+enum SpaceType : uint8_t {
+    S_HELLO = 1, S_DOC = 2, S_TITLE = 3, S_CLIPBOARD = 4, S_BELL = 5,
+    S_WELCOME = 20, S_KEY = 21, S_CHAR = 22, S_BUTTON = 23, S_MOVE = 24, S_SCROLL = 25, S_FOCUS = 26, S_RESIZE = 27, S_PASTE = 28,
+};
+
+/** The size of what we draw on, in pixels. */
+void surfaceSize(int &w, int &h) {
+    if (window) glfwGetFramebufferSize(window, &w, &h);
+    else w = spaceW, h = spaceH;
+}
+
+/** In a space, the panel fits the grid: its size follows the text size. */
+void fitSpaceToGrid(int cols, int rows) {
+    spaceW = int(std::ceil(float(cols) * look.cellW + 2 * look.pad));
+    spaceH = int(std::ceil(float(rows) * look.cellH + 2 * look.pad));
+}
+
+void setClipboard(const std::string &text) {
+    if (window) glfwSetClipboardString(window, text.c_str());
+    else {
+        std::vector<uint8_t> b;
+        putStr(b, text);
+        spaceSend(S_CLIPBOARD, b);
+    }
+}
+
+void setTitle(const std::string &title) {
+    if (window) glfwSetWindowTitle(window, (title.empty() ? "rcterm" : title).c_str());
+    else {
+        std::vector<uint8_t> b;
+        putStr(b, title.empty() ? "rcterm" : title);
+        spaceSend(S_TITLE, b);
+    }
+}
+
 // ── Frames ───────────────────────────────────────────────────────────────────────────────
 
 void play(std::vector<uint8_t> bytes) {
@@ -138,7 +224,7 @@ void play(std::vector<uint8_t> bytes) {
 
 void buildAndPlay() {
     int fw, fh;
-    glfwGetFramebufferSize(window, &fw, &fh);
+    surfaceSize(fw, fh);
     const auto t0 = std::chrono::steady_clock::now();
     auto bytes = buildFrame(*term, look, frameState, fw, fh);
     const auto t1 = std::chrono::steady_clock::now();
@@ -148,7 +234,16 @@ void buildAndPlay() {
         name << recordDir << "/" << std::setw(6) << std::setfill('0') << recorded++ << ".rc";
         std::ofstream(name.str(), std::ios::binary).write(reinterpret_cast<const char *>(bytes.data()), long(bytes.size()));
     }
-    play(std::move(bytes));
+    if (!window) { // to the space, which plays it
+        std::vector<uint8_t> b;
+        b.reserve(bytes.size() + 8);
+        putI32(b, fw);
+        putI32(b, fh);
+        b.insert(b.end(), bytes.begin(), bytes.end());
+        spaceSend(S_DOC, b);
+    } else {
+        play(std::move(bytes));
+    }
     const auto t2 = std::chrono::steady_clock::now();
     buildMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
     loadMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
@@ -251,7 +346,7 @@ void send(const std::string &s) {
         dirty = true;
     }
     frameState.cursorOn = true;
-    blinkAt = glfwGetTime() + 0.6;
+    blinkAt = now() + 0.6;
     pty.write(s);
 }
 
@@ -272,9 +367,7 @@ std::string tildeKey(int code, int mods) {
     return "\x1b[" + std::to_string(code) + "~";
 }
 
-void paste() {
-    const char *text = glfwGetClipboardString(window);
-    if (!text) return;
+void paste(const std::string &text) {
     std::string s = text;
     for (auto &c : s) if (c == '\n') c = '\r';
     if (term->bracketedPaste()) s = "\x1b[200~" + s + "\x1b[201~";
@@ -285,7 +378,8 @@ void setPointSize(float pt) {
     pointSize = std::clamp(pt, 6.0f, 72.0f);
     measure();
     int fw, fh, cols, rows;
-    glfwGetFramebufferSize(window, &fw, &fh);
+    if (!window) fitSpaceToGrid(term->cols(), term->rows()); // the panel grows, the grid stays
+    surfaceSize(fw, fh);
     gridFor(fw, fh, cols, rows);
     clearSelection();
     frameState.scrolledBack = 0;
@@ -304,11 +398,16 @@ void scrollBack(int lines) {
 }
 
 void onKey(GLFWwindow *, int key, int, int action, int mods) {
+    if (key == GLFW_KEY_LEFT_CONTROL || key == GLFW_KEY_RIGHT_CONTROL) ctrlHeld = action != GLFW_RELEASE;
     if (action == GLFW_RELEASE) return;
     if (mods & GLFW_MOD_SUPER) {
         switch (key) {
-        case GLFW_KEY_Q: case GLFW_KEY_W: glfwSetWindowShouldClose(window, GLFW_TRUE); break;
-        case GLFW_KEY_V: paste(); break;
+        case GLFW_KEY_Q: case GLFW_KEY_W: if (window) glfwSetWindowShouldClose(window, GLFW_TRUE); break;
+        case GLFW_KEY_V:
+            if (window) {
+                if (const char *text = glfwGetClipboardString(window)) paste(text);
+            }
+            break;
         case GLFW_KEY_C: copySelection(); break;
         case GLFW_KEY_A: selectAll(); break;
         case GLFW_KEY_EQUAL: case GLFW_KEY_KP_ADD: setPointSize(pointSize + 1); break;
@@ -372,8 +471,7 @@ void onKey(GLFWwindow *, int key, int, int action, int mods) {
 }
 
 void onChar(GLFWwindow *, unsigned int codepoint) {
-    if (glfwGetKey(window, GLFW_KEY_LEFT_CONTROL) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_RIGHT_CONTROL) == GLFW_PRESS)
-        return; // sent by onKey
+    if (ctrlHeld) return; // sent by onKey
     std::string s;
     const char32_t c = codepoint;
     if (c < 0x80) s += char(c);
@@ -387,8 +485,7 @@ void onChar(GLFWwindow *, unsigned int codepoint) {
 
 /** The cell under the mouse, 1-based, from window coordinates. */
 void cellAt(double x, double y, int &col, int &row) {
-    float sx = 1, sy = 1;
-    glfwGetWindowContentScale(window, &sx, &sy);
+    const float sx = pixelScale, sy = pixelScale;
     col = std::clamp(int((float(x) * sx - look.pad) / look.cellW), 0, term->cols() - 1) + 1;
     row = std::clamp(int((float(y) * sy - look.pad) / look.cellH), 0, term->rows() - 1) + 1;
 }
@@ -404,8 +501,7 @@ struct Selection {
 
 /** The cell under window point (x, y), as a position in the history and screen. */
 TextPos posAt(double x, double y) {
-    float sx = 1, sy = 1;
-    glfwGetWindowContentScale(window, &sx, &sy);
+    const float sx = pixelScale, sy = pixelScale;
     const int col = std::clamp(int(std::floor((float(x) * sx - look.pad) / look.cellW)), 0, term->cols() - 1);
     const int row = std::clamp(int(std::floor((float(y) * sy - look.pad) / look.cellH)), 0, term->rows() - 1);
     return {term->lineOfRow(row, frameState.scrolledBack), col};
@@ -441,9 +537,9 @@ void extendSelection(TextPos p) {
 }
 
 void startSelection(TextPos p) {
-    const double now = glfwGetTime();
-    sel.clicks = (now - sel.lastClickAt < 0.4 && p == sel.anchor) ? sel.clicks % 3 + 1 : 1;
-    sel.lastClickAt = now;
+    const double t = now();
+    sel.clicks = (t - sel.lastClickAt < 0.4 && p == sel.anchor) ? sel.clicks % 3 + 1 : 1;
+    sel.lastClickAt = t;
     sel.anchor = p;
     sel.dragging = true;
     frameState.selected = false;
@@ -455,7 +551,7 @@ void startSelection(TextPos p) {
 void copySelection() {
     if (!frameState.selected) return;
     const std::string text = term->text(frameState.selFrom, frameState.selTo);
-    if (!text.empty()) glfwSetClipboardString(window, text.c_str());
+    if (!text.empty()) setClipboard(text);
 }
 
 void selectAll() {
@@ -504,7 +600,8 @@ void onCursor(GLFWwindow *, double x, double y) {
     if (sel.dragging) {
         // Past the top or bottom of the window, the history scrolls under the selection.
         int w, h;
-        glfwGetWindowSize(window, &w, &h);
+        surfaceSize(w, h);
+        h = int(float(h) / pixelScale);
         if (y < 0) scrollBack(1);
         else if (y > h) scrollBack(-1);
         extendSelection(posAt(x, y));
@@ -548,7 +645,7 @@ void onFramebufferSize(GLFWwindow *, int w, int h) {
     }
     term->resize(cols, rows);
     pty.resize(cols, rows, w, h);
-    g.backend->onFramebufferResize(w, h);
+    if (g.backend) g.backend->onFramebufferResize(w, h);
     dirty = true;
 }
 
@@ -573,6 +670,226 @@ std::string unescape(const std::string &s) {
     return out;
 }
 
+struct Typed { std::string text; double at; bool done = false; };
+
+// ── In an rcspace ────────────────────────────────────────────────────────────────────────
+
+bool readAll(int fd, uint8_t *p, size_t n) {
+    while (n > 0) {
+        const ssize_t r = ::recv(fd, p, n, 0);
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) continue;
+            return false;
+        }
+        p += r;
+        n -= size_t(r);
+    }
+    return true;
+}
+
+int32_t getI32(const uint8_t *&p, const uint8_t *end) {
+    if (end - p < 4) { p = end; return 0; }
+    const int32_t v = int32_t(uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]);
+    p += 4;
+    return v;
+}
+
+float getF32(const uint8_t *&p, const uint8_t *end) {
+    const uint32_t u = uint32_t(getI32(p, end));
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+/** One frame from the space, read whole (blocking); false when it has gone. */
+bool spaceRead(uint8_t &type, std::vector<uint8_t> &payload) {
+    uint8_t head[5];
+    if (!readAll(spaceFd, head, 5)) return false;
+    const uint32_t n = uint32_t(head[1]) << 24 | uint32_t(head[2]) << 16 | uint32_t(head[3]) << 8 | head[4];
+    if (n > (64u << 20)) return false;
+    type = head[0];
+    payload.resize(n);
+    return n == 0 || readAll(spaceFd, payload.data(), n);
+}
+
+/** What the space sends: the input aimed at the panel, its focus, a size, the clipboard. */
+void spaceInput(uint8_t type, const std::vector<uint8_t> &payload) {
+    const uint8_t *p = payload.data(), *end = p + payload.size();
+    switch (type) {
+    case S_KEY: {
+        const int key = getI32(p, end), scancode = getI32(p, end), action = getI32(p, end), mods = getI32(p, end);
+        onKey(nullptr, key, scancode, action, mods);
+        break;
+    }
+    case S_CHAR: {
+        const int cp = getI32(p, end), mods = getI32(p, end);
+        if (!(mods & GLFW_MOD_CONTROL)) onChar(nullptr, unsigned(cp));
+        break;
+    }
+    case S_BUTTON: {
+        const int button = getI32(p, end), action = getI32(p, end), mods = getI32(p, end);
+        onMouseButton(nullptr, button, action, mods);
+        break;
+    }
+    case S_MOVE: { // pixels; the handlers take points
+        const float x = getF32(p, end), y = getF32(p, end);
+        onCursor(nullptr, x / pixelScale, y / pixelScale);
+        break;
+    }
+    case S_SCROLL: {
+        const float dx = getF32(p, end), dy = getF32(p, end);
+        onScroll(nullptr, dx, dy);
+        break;
+    }
+    case S_FOCUS: onFocus(nullptr, p < end ? *p : 0); break;
+    case S_RESIZE: {
+        const int w = getI32(p, end), h = getI32(p, end);
+        if (w > 0 && h > 0) {
+            spaceW = w;
+            spaceH = h;
+            onFramebufferSize(nullptr, w, h);
+        }
+        break;
+    }
+    case S_PASTE: {
+        const int32_t n = getI32(p, end);
+        if (n >= 0 && end - p >= n) paste(std::string(reinterpret_cast<const char *>(p), size_t(n)));
+        break;
+    }
+    default: break;
+    }
+}
+
+bool spaceConnect(const std::string &address) {
+    const auto colon = address.rfind(':');
+    const std::string host = colon == std::string::npos ? address : address.substr(0, colon);
+    const std::string port = colon == std::string::npos ? "47900" : address.substr(colon + 1);
+    addrinfo hints{}, *found = nullptr;
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host.c_str(), port.c_str(), &hints, &found) != 0) return false;
+    for (addrinfo *a = found; a; a = a->ai_next) {
+        const int fd = ::socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+        if (fd < 0) continue;
+        if (::connect(fd, a->ai_addr, a->ai_addrlen) == 0) {
+            const int one = 1;
+            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+#ifdef SO_NOSIGPIPE
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+            spaceFd = fd;
+            break;
+        }
+        ::close(fd);
+    }
+    freeaddrinfo(found);
+    return spaceFd >= 0;
+}
+
+/**
+ * rcterm as a panel of an rcspace: no window. The screens go to the space as documents, sized
+ * for the grid; the keys and the mouse come back from it.
+ */
+int runSpace(const std::string &address, int cols, int rows, const std::vector<std::string> &program, std::vector<Typed> typed) {
+    signal(SIGPIPE, SIG_IGN);
+    if (!spaceConnect(address)) {
+        std::cerr << "rcterm: no rcspace at " << address << "\n";
+        return 1;
+    }
+    {
+        std::vector<uint8_t> hello;
+        putStr(hello, "rcterm");
+        putI32(hello, 1);
+        spaceSend(S_HELLO, hello);
+    }
+    // The space says how many pixels to the point first.
+    uint8_t type = 0;
+    std::vector<uint8_t> payload;
+    if (!spaceRead(type, payload) || type != S_WELCOME) {
+        std::cerr << "rcterm: the space did not answer\n";
+        return 1;
+    }
+    {
+        const uint8_t *p = payload.data();
+        pixelScale = std::max(1.0f, getF32(p, p + payload.size()));
+    }
+    measure();
+    fitSpaceToGrid(cols, rows);
+    frameState.focused = false;
+
+    Terminal terminal(cols, rows);
+    term = &terminal;
+    terminal.reply = [](const std::string &s) { pty.write(s); };
+    terminal.titleChanged = [](const std::string &t) { setTitle(t); };
+    terminal.bell = [] { spaceSend(S_BELL, {}); };
+    if (!pty.start(program, cols, rows, spaceW, spaceH)) {
+        std::cerr << "rcterm: could not start the program\n";
+        return 1;
+    }
+    setTitle(program.empty() ? "shell" : program[0]);
+
+    const double start = now();
+    uint64_t shownGeneration = ~0ull;
+    blinkAt = start + 0.6;
+    bool spaceGone = false;
+    char buffer[65536];
+    while (!ended && !spaceGone) {
+        const double t0 = now();
+        const int wait = int(std::max(0.0, std::min(blinkAt, t0 + 0.25) - t0) * 1000) + 1;
+        pollfd fds[2] = {{pty.fd(), POLLIN, 0}, {spaceFd, POLLIN, 0}};
+        poll(fds, 2, wait);
+        if (fds[0].revents) {
+            // All there is now, then one frame for it.
+            for (;;) {
+                const long n = pty.read(buffer, sizeof buffer);
+                if (n < 0) { ended = true; break; }
+                if (n == 0) break;
+                terminal.feed(buffer, size_t(n));
+                frameState.cursorOn = true;
+                blinkAt = now() + 0.6;
+                pollfd again{pty.fd(), POLLIN, 0};
+                if (poll(&again, 1, 0) <= 0) break;
+            }
+        }
+        if (fds[1].revents) {
+            do {
+                if (!spaceRead(type, payload)) { spaceGone = true; break; }
+                spaceInput(type, payload);
+                fds[1].revents = 0;
+            } while (poll(&fds[1], 1, 0) > 0 && fds[1].revents);
+        }
+        static bool wasAlt = false;
+        if (terminal.altScreen() != wasAlt) {
+            wasAlt = terminal.altScreen();
+            clearSelection();
+        }
+        const double t = now();
+        for (auto &k : typed) {
+            if (!k.done && t - start >= k.at) {
+                k.done = true;
+                send(k.text);
+            }
+        }
+        if (t >= blinkAt) {
+            blinkAt = t + 0.6;
+            if (terminal.cursorBlinks() && frameState.focused && frameState.scrolledBack == 0) {
+                frameState.cursorOn = !frameState.cursorOn;
+                dirty = true;
+            }
+        }
+        if (terminal.generation() != shownGeneration || dirty) {
+            shownGeneration = terminal.generation();
+            dirty = false;
+            buildAndPlay();
+        }
+    }
+    const bool programEnded = ended && !spaceGone;
+    ended = true;
+    const int status = programEnded ? pty.exitStatus() : 0;
+    ::close(spaceFd);
+    return status > 0 ? status : 0;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -580,13 +897,13 @@ int main(int argc, char **argv) {
     bool cpu = false;
     std::string snapshot;
     double snapshotAfter = 3;
-    struct Typed { std::string text; double at; bool done = false; };
     std::vector<Typed> typed;
     // Scripted actions for testing: --drag X1,Y1,X2,Y2@S (window points), --click X,Y,N@S (N
     // clicks), --resize COLSxROWS@S, --print-selection@S (to stderr).
     struct Action { char kind; float a = 0, b = 0, c = 0, d = 0; double at; bool done = false; };
     std::vector<Action> actions;
     std::vector<std::string> program;
+    std::string spaceAddress;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
         auto next = [&] { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
@@ -599,6 +916,7 @@ int main(int argc, char **argv) {
         else if (a == "--snapshot") snapshot = next();
         else if (a == "--after") snapshotAfter = std::stod(next());
         else if (a == "--bench") benchRuns = std::stoi(next());
+        else if (a == "--space") spaceAddress = next();
         else if (a == "--type") {
             const std::string v = next();
             const size_t at = v.rfind('@');
@@ -623,6 +941,7 @@ int main(int argc, char **argv) {
         }
     }
     if (!recordDir.empty()) std::system(("mkdir -p '" + recordDir + "'").c_str());
+    if (!spaceAddress.empty()) return runSpace(spaceAddress, cols, rows, program, typed);
 
     if (!glfwInit()) return 1;
     glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
@@ -654,7 +973,7 @@ int main(int argc, char **argv) {
     Terminal terminal(cols, rows);
     term = &terminal;
     terminal.reply = [](const std::string &s) { pty.write(s); };
-    terminal.titleChanged = [](const std::string &t) { glfwSetWindowTitle(window, (t.empty() ? "rcterm" : t).c_str()); };
+    terminal.titleChanged = [](const std::string &t) { setTitle(t); };
 
     if (!pty.start(program, cols, rows, fw, fh)) {
         std::cerr << "rcterm: could not start the program\n";
@@ -686,12 +1005,12 @@ int main(int argc, char **argv) {
     glfwSetWindowContentScaleCallback(window, onContentScale);
 
     static const bool debug = getenv("RCTERM_DEBUG") != nullptr;
-    const double start = glfwGetTime();
+    const double start = now();
     uint64_t shownGeneration = ~0ull;
     blinkAt = start + 0.6;
     while (!glfwWindowShouldClose(window)) {
-        const double now = glfwGetTime();
-        const double wait = std::max(0.0, std::min(blinkAt, now + 0.25) - now);
+        const double t0 = now();
+        const double wait = std::max(0.0, std::min(blinkAt, t0 + 0.25) - t0);
         glfwWaitEventsTimeout(std::max(wait, 0.001));
 
         std::string input;
@@ -703,7 +1022,7 @@ int main(int argc, char **argv) {
             terminal.feed(input.data(), input.size());
             if (benchRuns) allInput += input;
             frameState.cursorOn = true;
-            blinkAt = glfwGetTime() + 0.6;
+            blinkAt = now() + 0.6;
         }
         if (ended && input.empty()) break;
         static bool wasAlt = false;
@@ -712,7 +1031,7 @@ int main(int argc, char **argv) {
             clearSelection();
         }
 
-        const double t = glfwGetTime();
+        const double t = now();
         for (auto &k : typed) {
             if (!k.done && t - start >= k.at) {
                 k.done = true;

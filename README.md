@@ -22,6 +22,8 @@ build/rcterm --record frames/      # also keep every frame as frames/NNNNNN.rc
 ```
 
 Options: `--font-size PT` (13), `--size COLSxROWS` (100x30), `--record DIR`, `--cpu`.
+`--space HOST:PORT` opens no window: the screens go to an rcspace (`../rcspace`) as a panel
+there, and its keys and mouse come back.
 For testing: `--snapshot FILE --after S` writes the window as a PNG and quits;
 `--type 'TEXT@S'` types TEXT S seconds in (`\n \r \t \e \xNN`); `--drag X1,Y1,X2,Y2@S`,
 `--click X,Y,N@S`, `--resize COLSxROWS@S` and `--print-selection@S` script the mouse, the
