@@ -12,6 +12,8 @@ struct Link {
     bool found = false;
     TextPos from, to;  // its first and last cells
     std::string path;  // as written: absolute, from the home (~/…) or relative
+    std::string seen;  // the word read at the cell, a path or not
+    std::string why;   // not found: why not
 };
 
 /** The path at [p], read across rows the program ran on into (a long path, wrapped). */

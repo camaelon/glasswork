@@ -35,7 +35,7 @@ bool viewable(const std::string &path) {
 
 Link pathAt(const Terminal &term, TextPos p) {
     Link none;
-    if (!term.lineAt(p.line)) return none;
+    if (!term.lineAt(p.line)) { none.why = "no line there"; return none; }
     // The logical line: back over the rows that ran on into this one, on over those it runs into.
     int64_t first = p.line, last = p.line;
     for (int n = 0; n < 16 && first > term.firstLine(); n++) {
@@ -53,7 +53,7 @@ Link pathAt(const Terminal &term, TextPos p) {
     int at = -1;
     for (int64_t line = first; line <= last; line++) {
         const Line *l = term.lineAt(line);
-        if (!l) return none;
+        if (!l) { none.why = "no line there"; return none; }
         for (int x = 0; x < int(l->size()); x++) {
             const Cell &c = (*l)[size_t(x)];
             const bool here = line == p.line && (x == p.col || (c.width == 0 && x == p.col));
@@ -65,13 +65,18 @@ Link pathAt(const Terminal &term, TextPos p) {
             text.push_back({{line, x}, c.ch});
         }
     }
-    if (at < 0 || !pathChar(text[size_t(at)].ch)) return none;
+    if (at < 0) { none.why = "no cell there"; return none; }
+    if (!pathChar(text[size_t(at)].ch)) {
+        none.why = text[size_t(at)].ch == ' ' ? "a blank" : "not a character of a path";
+        return none;
+    }
     int a = at, b = at;
     while (a > 0 && pathChar(text[size_t(a) - 1].ch)) a--;
     while (b + 1 < int(text.size()) && pathChar(text[size_t(b) + 1].ch)) b++;
     auto ch = [&](int i) { return text[size_t(i)].ch; };
+    for (int i = a; i <= b; i++) appendUtf8(none.seen, ch(i));
     // Not a link to the web, nor a name=value's name, nor the punctuation after it.
-    for (int i = a; i + 2 <= b; i++) if (ch(i) == ':' && ch(i + 1) == '/' && ch(i + 2) == '/') return none;
+    for (int i = a; i + 2 <= b; i++) if (ch(i) == ':' && ch(i + 1) == '/' && ch(i + 2) == '/') { none.why = "a link to the web, not a file"; return none; }
     for (int i = a; i < b; i++) if (ch(i) == '=') a = i + 1;
     while (b > a && strchr(".,:#", int(ch(b) < 0x80 ? ch(b) : 'x'))) b--;
     // A line and column after it (file.c:12:3) are not part of it.
@@ -81,10 +86,15 @@ Link pathAt(const Terminal &term, TextPos p) {
         if (d < b && d > a && ch(d) == ':') b = d - 1;
     }
     while (a < b && strchr(":,#=", int(ch(a) < 0x80 ? ch(a) : 'x'))) a++;
-    if (at < a || at > b || b - a < 2) return none;
+    if (at < a || at > b || b - a < 2) { none.why = "too short, or the click is on its punctuation"; return none; }
     Link link;
+    link.seen = none.seen;
     for (int i = a; i <= b; i++) appendUtf8(link.path, ch(i));
-    if (!viewable(link.path)) return none;
+    if (!viewable(link.path)) {
+        none.path = link.path;
+        none.why = "not a kind of file that is shown (pdf, png, jpg, jpeg, gif, webp, heic, tif, tiff, bmp, rc)";
+        return none;
+    }
     link.found = true;
     link.from = text[size_t(a)].pos;
     link.to = text[size_t(b)].pos;

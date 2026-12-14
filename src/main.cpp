@@ -978,6 +978,7 @@ void openLink(const std::string &written) {
         const std::string name = slash == std::string::npos ? written : written.substr(slash + 1);
         std::string local;
         if (!host.empty()) {
+            std::cerr << "glasswork: fetching " << written << " from " << host << " (scp)\n";
             notice("Fetching " + name + " ...", 0);
             const char *tmp = getenv("TMPDIR");
             std::string dir = tmp && *tmp ? tmp : "/tmp";
@@ -1003,7 +1004,9 @@ void openLink(const std::string &written) {
             }
         } else {
             local = localPath(written, ptyFd);
+            std::cerr << "glasswork: no --ssh session, so a file of this machine: " << local << "\n";
             if (access(local.c_str(), R_OK) != 0) {
+                std::cerr << "glasswork: " << local << " not found here\n";
                 notice("Not found: " + written, 5);
                 busy = false;
                 return;
@@ -1042,6 +1045,8 @@ void openLink(const std::string &written) {
             if (!space.empty()) { argv.push_back("--space"); argv.push_back(space); }
             ok = spawnDetached(argv, nullptr);
         }
+        std::cerr << "glasswork: viewer for " << local << (inSpace ? " (a panel in the space)" : !space.empty() ? " (a panel in the space)" : " (a window)")
+                  << (ok ? " started\n" : " did not start\n");
         notice(ok ? "" : name + ": the viewer did not start", ok ? 0 : 5);
         busy = false;
     }).detach();
@@ -1084,20 +1089,49 @@ void onMouseButton(GLFWwindow *, int button, int action, int mods) {
     const bool selecting = sel.dragging || !term->mouseMode() || (mods & (GLFW_MOD_SHIFT | GLFW_MOD_SUPER));
     if (xb == 0 && selecting) {
         static TextPos pressed;
+        static double pressedAt = 0;
         if (action == GLFW_PRESS) {
             pressed = posAt(mouseX, mouseY);
+            pressedAt = now();
             startSelection(pressed);
         } else {
             sel.dragging = false;
-            // A click with no drag, on a path: the file is opened.
-            if (sel.clicks == 1 && !frameState.selected && posAt(mouseX, mouseY) == pressed) {
-                const Link link = pathAt(*term, pressed);
-                if (link.found) openLink(link.path);
+            // A short click on a path, let go on the same path (a hand's tap in a space wavers
+            // over a few cells: that is no selection): the file is opened.
+            const TextPos let = posAt(mouseX, mouseY);
+            const double held = now() - pressedAt;
+            const Link link = pathAt(*term, pressed);
+            const Link end = pathAt(*term, let);
+            // What the click was read as, said on the error output.
+            std::ostringstream say;
+            say << "glasswork: click at row " << pressed.line - term->lineOfRow(0, frameState.scrolledBack) + 1 << ", column " << pressed.col + 1;
+            if (!(let == pressed)) say << " (let go at row " << let.line - term->lineOfRow(0, frameState.scrolledBack) + 1 << ", column " << let.col + 1 << ")";
+            say << ", held " << std::fixed << std::setprecision(2) << held << " s: ";
+            if (!link.seen.empty()) say << "read \"" << link.seen << "\"";
+            else say << "nothing read";
+            bool open = false;
+            if (!link.found) say << ": " << link.why;
+            else if (sel.clicks != 1) say << ": a path, but a double or triple click (selects)";
+            else if (held >= 0.8) say << ": a path, but held too long (0.8 s at most)";
+            else if (!(end.found && link.from == end.from && link.to == end.to)) say << ": a path, but let go off it (a drag: selects)";
+            else {
+                say << ": the path " << link.path << ", opened";
+                open = true;
+            }
+            std::cerr << say.str() << "\n";
+            if (open) {
+                if (frameState.selected) clearSelection();
+                openLink(link.path);
             }
         }
         return;
     }
-    if (term->mouseMode()) reportMouse(xb, action == GLFW_PRESS, mods, false);
+    if (term->mouseMode()) {
+        if (xb == 0 && action == GLFW_PRESS) {
+            std::cerr << "glasswork: click sent to the program, which has the mouse (Cmd-click opens a path)\n";
+        }
+        reportMouse(xb, action == GLFW_PRESS, mods, false);
+    }
 }
 
 /** The window's own clicks: the share button and the code first, then the terminal's. */
