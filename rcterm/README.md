@@ -1,0 +1,75 @@
+# rcterm
+
+A terminal emulator whose screen is RemoteCompose. A program runs on a pseudo-terminal; its
+output drives a VT100 / xterm screen; every change of that screen becomes a complete
+RemoteCompose document, which the kobento-libs C++ engine plays in the window.
+
+```
+program ⇄ pty ⇄ Terminal (VT/xterm parser, cells) → buildFrame → .rc document → rccore + rcskia → window
+```
+
+## Build and run
+
+Needs kobento-libs next to this repository (or `-DKOBENTO_LIBS_DIR=...`), built once so its
+Skia, GLFW and miniz downloads can be reused.
+
+```sh
+cmake -S . -B build
+cmake --build build -j10 --target rcterm
+build/rcterm                       # your login shell
+build/rcterm -- vim README.md      # any program
+build/rcterm --record frames/      # also keep every frame as frames/NNNNNN.rc
+```
+
+Options: `--font-size PT` (13), `--size COLSxROWS` (100x30), `--record DIR`, `--cpu`.
+`--space HOST:PORT` opens no window: the screens go to an rcspace (`../rcspace`) as a panel
+there, and its keys and mouse come back.
+For testing: `--snapshot FILE --after S` writes the window as a PNG and quits;
+`--type 'TEXT@S'` types TEXT S seconds in (`\n \r \t \e \xNN`); `--drag X1,Y1,X2,Y2@S`,
+`--click X,Y,N@S`, `--resize COLSxROWS@S` and `--print-selection@S` script the mouse, the
+window and the selection. `RCTERM_DEBUG=1` prints each
+frame's size and build / load times. `--bench N --after S` waits S seconds, then times
+each stage of making a frame (parse output, build, engine parse and setup, paint, present)
+N times, prints mean / median / p95 / best and quits.
+
+Selection: drag to select, double-click for a word, triple-click for a line (across the rows
+it wraps on); hold Shift when the program has the mouse. Dragging past the top or bottom
+scrolls the history. Cmd-C copies (wrapped rows join into one line, trailing spaces dropped),
+Cmd-A selects everything; typing puts the selection away.
+
+Resizing rewraps: rows the program wrote past the end of are joined back into their lines and
+cut again at the new width, in the history too, and the cursor stays on its character. The
+alternate screen (vim, top…) is the program's to redraw, and is only cut or padded.
+
+Keys: as a terminal's. Cmd-V pastes (bracketed when the program asks), Cmd-+ / Cmd-- / Cmd-0
+change the text size, Shift-Page Up / Down and the wheel scroll back through the history,
+Cmd-Q quits.
+
+## A frame
+
+Each frame is one small document (about 6 KB for 100×30 of text), written by `RcWriter`:
+
+- the header, with the window's size in pixels;
+- per row, one `DATA_TEXT` with the row's characters;
+- runs of one background color as `DRAW_RECT`;
+- runs of one look (color, weight, italic) as `DRAW_TEXT_RUN` into the row's text, in Menlo.
+  Characters other than ASCII are placed one by one, so a fallback font's glyph keeps to the grid;
+- box drawing (light, heavy, double) and block elements as rectangles, so lines meet across cells;
+- the selection, as a background under the selected cells;
+- underline, strike, the cursor (block, bar, underline, or an outline when the window is not
+  focused) and a scroll bar when scrolled back.
+
+Building a frame takes about 0.03 ms and loading it into the engine about 0.4 ms.
+
+## The terminal
+
+`Terminal` implements what full-screen programs use: UTF-8, the alternate screen (47, 1047,
+1049), scroll regions, insert / delete of lines and characters, SGR (bold, dim, italic,
+underline, blink, inverse, hidden, strike; 16, 256 and 24-bit colors, with `;` or `:`),
+the DEC line-drawing set, tab stops, cursor save / restore, DECSCUSR cursor shapes, application
+cursor keys, bracketed paste, focus events, mouse reporting (1000, 1002, 1003; SGR 1006 or
+the legacy encoding), device attributes and cursor-position reports, OSC 0 / 2 titles, wide
+(East Asian, emoji) characters, and 10,000 lines of history. `TERM` is `xterm-256color`.
+
+Not yet: combining marks (dropped), rectangular selection,
+OSC 8 hyperlinks, OSC 52 clipboard, sixel or kitty images.
