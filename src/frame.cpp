@@ -6,7 +6,7 @@
 #include <cmath>
 #include <string>
 
-namespace rcterm {
+namespace glasswork {
 
 namespace {
 
@@ -459,4 +459,4 @@ std::vector<uint8_t> buildFrame(const Terminal &term, const Look &look, const Fr
     return w.take();
 }
 
-} // namespace rcterm
+} // namespace glasswork

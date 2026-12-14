@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace rcterm {
+namespace glasswork {
 
 /** Cell metrics and colors, in document pixels. */
 struct Look {
@@ -66,4 +66,4 @@ void hideButton(const Look &look, int width, float &l, float &t, float &r, float
 std::vector<uint8_t> buildFrame(const Terminal &term, const Look &look, const FrameState &state,
                                 int width, int height, const Overlay *overlay = nullptr);
 
-} // namespace rcterm
+} // namespace glasswork

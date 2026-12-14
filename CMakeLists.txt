@@ -1,12 +1,12 @@
-# rcterm: a terminal emulator whose screen is RemoteCompose. Every change of the screen is a
+# glasswork: a terminal emulator whose screen is RemoteCompose. Every change of the screen is a
 # RemoteCompose document, played in the window by the kobento-libs C++ engine.
 #
 #   cmake -S . -B build && cmake --build build -j
 #
-# kobento-libs is a sibling checkout of this repository (../../kobento-libs from here), or
+# kobento-libs is a sibling checkout of this repository (../kobento-libs from here), or
 # -DKOBENTO_LIBS_DIR=/path/to/kobento-libs.
 cmake_minimum_required(VERSION 3.20)
-project(RcTerm LANGUAGES C CXX)
+project(Glasswork LANGUAGES C CXX)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
@@ -15,7 +15,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-set(KOBENTO_LIBS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../kobento-libs" CACHE PATH "kobento-libs checkout")
+set(KOBENTO_LIBS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../kobento-libs" CACHE PATH "kobento-libs checkout")
 if(NOT EXISTS "${KOBENTO_LIBS_DIR}/CMakeLists.txt")
     message(FATAL_ERROR "kobento-libs not found at ${KOBENTO_LIBS_DIR}: pass -DKOBENTO_LIBS_DIR=…")
 endif()
@@ -30,17 +30,17 @@ add_subdirectory("${KOBENTO_LIBS_DIR}" kobento-libs)
 
 # The emulator and the writer alone, without the engine: what a host that sends frames
 # elsewhere would link.
-add_library(rcterm-core STATIC
+add_library(glasswork-core STATIC
     src/terminal.cpp
     src/frame.cpp
     src/rcwriter.cpp
     src/qr.cpp
     src/pty.cpp
 )
-target_include_directories(rcterm-core PUBLIC src)
+target_include_directories(glasswork-core PUBLIC src)
 if(NOT APPLE)
-    target_link_libraries(rcterm-core PUBLIC util)
+    target_link_libraries(glasswork-core PUBLIC util)
 endif()
 
-add_executable(rcterm src/main.cpp)
-target_link_libraries(rcterm PRIVATE rcterm-core rcplayer)
+add_executable(glasswork src/main.cpp)
+target_link_libraries(glasswork PRIVATE glasswork-core rcplayer)

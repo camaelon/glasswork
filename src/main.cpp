@@ -1,8 +1,8 @@
-// rcterm: a terminal whose screen is RemoteCompose. A program runs on a pseudo-terminal, its
+// glasswork: a terminal whose screen is RemoteCompose. A program runs on a pseudo-terminal, its
 // output drives a VT/xterm screen, and every change of the screen becomes a RemoteCompose
 // document that the kobento-libs engine plays in the window.
 //
-//   rcterm [options] [-- program args…]     (the login shell when no program is given)
+//   glasswork [options] [-- program args…]     (the login shell when no program is given)
 //
 //   --font-size PT        text size in points (13)
 //   --size COLSxROWS      the window's size in characters (100x30)
@@ -72,7 +72,7 @@
 #include <sstream>
 #include <thread>
 
-using namespace rcterm;
+using namespace glasswork;
 using namespace rcplayer;
 
 namespace {
@@ -208,10 +208,10 @@ void setClipboard(const std::string &text) {
     }
 }
 
-std::string lastTitle = "rcterm";
+std::string lastTitle = "glasswork";
 
 void setTitle(const std::string &title) {
-    lastTitle = title.empty() ? "rcterm" : title;
+    lastTitle = title.empty() ? "glasswork" : title;
     if (window) glfwSetWindowTitle(window, lastTitle.c_str());
     if (!window || spaceFd >= 0) {
         std::vector<uint8_t> b;
@@ -446,7 +446,7 @@ void play(std::vector<uint8_t> bytes) {
     try {
         ok = g.doc->initFromBuffer(buffer);
     } catch (const std::exception &e) {
-        std::cerr << "rcterm: frame: " << e.what() << "\n";
+        std::cerr << "glasswork: frame: " << e.what() << "\n";
     }
     if (!ok) {
         g.doc.reset();
@@ -1065,18 +1065,18 @@ bool spaceConnect(const std::string &address) {
 }
 
 /**
- * rcterm as a panel of an rcspace: no window. The screens go to the space as documents, sized
+ * glasswork as a panel of an rcspace: no window. The screens go to the space as documents, sized
  * for the grid; the keys and the mouse come back from it.
  */
 int runSpace(const std::string &address, int cols, int rows, const std::vector<std::string> &program, std::vector<Typed> typed) {
     signal(SIGPIPE, SIG_IGN);
     if (!spaceConnect(address)) {
-        std::cerr << "rcterm: no rcspace at " << address << "\n";
+        std::cerr << "glasswork: no rcspace at " << address << "\n";
         return 1;
     }
     {
         std::vector<uint8_t> hello;
-        putStr(hello, "rcterm");
+        putStr(hello, "glasswork");
         putI32(hello, 1);
         spaceSend(S_HELLO, hello);
     }
@@ -1084,7 +1084,7 @@ int runSpace(const std::string &address, int cols, int rows, const std::vector<s
     uint8_t type = 0;
     std::vector<uint8_t> payload;
     if (!spaceRead(type, payload) || type != S_WELCOME) {
-        std::cerr << "rcterm: the space did not answer\n";
+        std::cerr << "glasswork: the space did not answer\n";
         return 1;
     }
     {
@@ -1101,7 +1101,7 @@ int runSpace(const std::string &address, int cols, int rows, const std::vector<s
     terminal.titleChanged = [](const std::string &t) { setTitle(t); };
     terminal.bell = [] { spaceSend(S_BELL, {}); };
     if (!pty.start(program, cols, rows, spaceW, spaceH)) {
-        std::cerr << "rcterm: could not start the program\n";
+        std::cerr << "glasswork: could not start the program\n";
         return 1;
     }
     setTitle(program.empty() ? "shell" : program[0]);
@@ -1216,7 +1216,7 @@ int main(int argc, char **argv) {
             x.at = std::stod(a.substr(18));
             actions.push_back(x);
         } else {
-            std::cerr << "usage: rcterm [--font-size PT] [--size COLSxROWS] [--record DIR] [--cpu]\n"
+            std::cerr << "usage: glasswork [--font-size PT] [--size COLSxROWS] [--record DIR] [--cpu]\n"
                          "              [--snapshot FILE [--after S]] [--type TEXT@S] [-- program args…]\n";
             return 2;
         }
@@ -1228,7 +1228,7 @@ int main(int argc, char **argv) {
     glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 2);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 1);
-    window = glfwCreateWindow(800, 600, "rcterm", nullptr, nullptr);
+    window = glfwCreateWindow(800, 600, "glasswork", nullptr, nullptr);
     if (!window) return 1;
     float sx = 1, sy = 1;
     glfwGetWindowContentScale(window, &sx, &sy);
@@ -1257,7 +1257,7 @@ int main(int argc, char **argv) {
     terminal.titleChanged = [](const std::string &t) { setTitle(t); };
 
     if (!pty.start(program, cols, rows, fw, fh)) {
-        std::cerr << "rcterm: could not start the program\n";
+        std::cerr << "glasswork: could not start the program\n";
         return 1;
     }
     std::thread reader([] {
@@ -1286,7 +1286,7 @@ int main(int argc, char **argv) {
     glfwSetFramebufferSizeCallback(window, onFramebufferSize);
     glfwSetWindowContentScaleCallback(window, onContentScale);
 
-    static const bool debug = getenv("RCTERM_DEBUG") != nullptr;
+    static const bool debug = getenv("GLASSWORK_DEBUG") != nullptr;
     const double start = now();
     uint64_t shownGeneration = ~0ull;
     blinkAt = start + 0.6;
@@ -1311,13 +1311,13 @@ int main(int argc, char **argv) {
         // now on; what it sends is input as the window's (its size and scale are not ours to follow).
         if (spaceJoined.exchange(false)) {
             std::vector<uint8_t> hello;
-            putStr(hello, "rcterm");
+            putStr(hello, "glasswork");
             putI32(hello, 1);
             spaceSend(S_HELLO, hello);
             std::vector<uint8_t> title;
             putStr(title, lastTitle);
             spaceSend(S_TITLE, title);
-            std::cerr << "rcterm: shown in a space too\n";
+            std::cerr << "glasswork: shown in a space too\n";
             hideCode();
             dirty = true;
         }
@@ -1333,7 +1333,7 @@ int main(int argc, char **argv) {
             }
         }
         if (spaceLeft.exchange(false)) {
-            std::cerr << "rcterm: the space went\n";
+            std::cerr << "glasswork: the space went\n";
             dirty = true;
         }
         static bool wasAlt = false;

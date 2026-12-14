@@ -4,7 +4,7 @@
 #include <cctype>
 #include <cstring>
 
-namespace rcterm {
+namespace glasswork {
 
 namespace {
 
@@ -944,4 +944,4 @@ void Terminal::osc() {
     osc_.clear();
 }
 
-} // namespace rcterm
+} // namespace glasswork

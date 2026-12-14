@@ -2,7 +2,7 @@
 
 #include <cstring>
 
-namespace rcterm {
+namespace glasswork {
 
 int32_t floatBits(float f) {
     int32_t bits;
@@ -93,4 +93,4 @@ void RcWriter::textRun(int textId, int start, int end, float x, float y) {
     i8(0); // left to right
 }
 
-} // namespace rcterm
+} // namespace glasswork

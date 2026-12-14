@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-namespace rcterm {
+namespace glasswork {
 
 struct QrCode {
     int size = 0;                 // modules a side; 0: the text does not fit
@@ -18,4 +18,4 @@ struct QrCode {
 /** The smallest code that holds [text]. */
 QrCode makeQr(const std::string &text);
 
-} // namespace rcterm
+} // namespace glasswork

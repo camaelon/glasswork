@@ -1,4 +1,4 @@
-# rcterm
+# glasswork
 
 A terminal emulator whose screen is RemoteCompose. A program runs on a pseudo-terminal; its
 output drives a VT100 / xterm screen; every change of that screen becomes a complete
@@ -15,10 +15,10 @@ Skia, GLFW and miniz downloads can be reused.
 
 ```sh
 cmake -S . -B build
-cmake --build build -j10 --target rcterm
-build/rcterm                       # your login shell
-build/rcterm -- vim README.md      # any program
-build/rcterm --record frames/      # also keep every frame as frames/NNNNNN.rc
+cmake --build build -j10 --target glasswork
+build/glasswork                       # your login shell
+build/glasswork -- vim README.md      # any program
+build/glasswork --record frames/      # also keep every frame as frames/NNNNNN.rc
 ```
 
 Options: `--font-size PT` (13), `--size COLSxROWS` (100x30), `--record DIR`, `--cpu`.
@@ -36,7 +36,7 @@ is typed in the window still goes to the terminal.
 For testing: `--snapshot FILE --after S` writes the window as a PNG and quits;
 `--type 'TEXT@S'` types TEXT S seconds in (`\n \r \t \e \xNN`); `--drag X1,Y1,X2,Y2@S`,
 `--click X,Y,N@S`, `--resize COLSxROWS@S` and `--print-selection@S` script the mouse, the
-window and the selection. `RCTERM_DEBUG=1` prints each
+window and the selection. `GLASSWORK_DEBUG=1` prints each
 frame's size and build / load times. `--bench N --after S` waits S seconds, then times
 each stage of making a frame (parse output, build, engine parse and setup, paint, present)
 N times, prints mean / median / p95 / best and quits.

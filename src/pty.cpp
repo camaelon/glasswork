@@ -16,7 +16,7 @@
 #include <pty.h>
 #endif
 
-namespace rcterm {
+namespace glasswork {
 
 Pty::~Pty() {
     if (fd_ >= 0) close(fd_);
@@ -70,7 +70,7 @@ bool Pty::start(const std::vector<std::string> &argv, int cols, int rows, int wi
     if (pid == 0) {
         setenv("TERM", "xterm-256color", 1);
         setenv("COLORTERM", "truecolor", 1);
-        setenv("TERM_PROGRAM", "rcterm", 1);
+        setenv("TERM_PROGRAM", "glasswork", 1);
         unsetenv("TERM_PROGRAM_VERSION");
         if (!getenv("LANG")) setenv("LANG", "en_US.UTF-8", 1);
         signal(SIGPIPE, SIG_DFL);
@@ -85,7 +85,7 @@ bool Pty::start(const std::vector<std::string> &argv, int cols, int rows, int wi
             args.push_back(nullptr);
             execvp(args[0], args.data());
         }
-        perror("rcterm: exec");
+        perror("glasswork: exec");
         _exit(127);
     }
     fd_ = fd;
@@ -130,4 +130,4 @@ int Pty::exitStatus() {
     return status_;
 }
 
-} // namespace rcterm
+} // namespace glasswork

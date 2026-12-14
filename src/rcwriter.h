@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-namespace rcterm {
+namespace glasswork {
 
 class RcWriter {
 public:
@@ -61,4 +61,4 @@ private:
 
 int32_t floatBits(float f);
 
-} // namespace rcterm
+} // namespace glasswork

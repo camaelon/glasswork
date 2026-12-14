@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace rcterm {
+namespace glasswork {
 
 /** A color as the program asked for it: the default, one of the 256 indexed, or RGB. */
 struct Color {
@@ -191,4 +191,4 @@ private:
 /** Columns a character takes: 0 (combining), 1 or 2 (wide). */
 int charWidth(char32_t c);
 
-} // namespace rcterm
+} // namespace glasswork

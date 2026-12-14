@@ -4,7 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace rcterm {
+namespace glasswork {
 namespace {
 
 const char *ALNUM = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
@@ -242,4 +242,4 @@ QrCode makeQr(const std::string &text) {
     return code;
 }
 
-} // namespace rcterm
+} // namespace glasswork

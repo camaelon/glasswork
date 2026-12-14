@@ -5,7 +5,7 @@
 #include <sys/types.h>
 #include <vector>
 
-namespace rcterm {
+namespace glasswork {
 
 class Pty {
 public:
@@ -30,4 +30,4 @@ private:
     int status_ = -1;
 };
 
-} // namespace rcterm
+} // namespace glasswork
