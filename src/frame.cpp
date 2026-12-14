@@ -284,6 +284,36 @@ void drawCode(RcWriter &w, const Look &look, const Overlay &o, int width, int he
 
 } // namespace
 
+std::vector<uint8_t> buildPage(const Look &look, const std::vector<uint8_t> &picture, int pictureW, int pictureH,
+                               int width, int height, const std::string &label) {
+    RcWriter w;
+    w.header(width, height);
+    w.paint(RcWriter::textPaint(look.fontSize));
+    w.typeface(400, false);
+    w.color(0xFF1B1E24);
+    w.rect(0, 0, float(width), float(height));
+    if (!picture.empty() && pictureW > 0 && pictureH > 0) {
+        const float s = std::min(float(width) / float(pictureW), float(height) / float(pictureH));
+        const float pw = std::round(float(pictureW) * s), ph = std::round(float(pictureH) * s);
+        const float l = std::round((float(width) - pw) / 2), t = std::round((float(height) - ph) / 2);
+        const int id = w.bitmap(picture, pictureW, pictureH);
+        w.color(0xFFFFFFFF);
+        w.drawBitmap(id, l, t, l + pw, t + ph);
+    }
+    if (!label.empty()) {
+        size_t n = 0;
+        for (unsigned char c : label) n += (c & 0xC0) != 0x80;
+        const float tw = float(n) * look.cellW, h = look.cellH * 1.3f;
+        const float l = std::round((float(width) - tw) / 2 - look.cellW), b = float(height) - look.pad;
+        w.color(0xE0283040);
+        w.rect(l, b - h, l + tw + look.cellW * 2, b);
+        const int id = w.text(label);
+        w.color(0xFFF2F4F7);
+        w.textRun(id, 0, int(n), l + look.cellW, b - h + look.baseline + (h - look.cellH) / 2);
+    }
+    return w.take();
+}
+
 std::vector<uint8_t> buildFrame(const Terminal &term, const Look &look, const FrameState &state,
                                 int width, int height, const Overlay *overlay) {
     RcWriter w;
@@ -394,6 +424,18 @@ std::vector<uint8_t> buildFrame(const Terminal &term, const Look &look, const Fr
             x = lastInk + 1;
         }
 
+        // The path under the pointer, underlined.
+        if (state.link) {
+            const int64_t lineNo = term.lineOfRow(y, back);
+            if (lineNo >= state.linkFrom.line && lineNo <= state.linkTo.line) {
+                const int from = lineNo == state.linkFrom.line ? state.linkFrom.col : 0;
+                const int to = lineNo == state.linkTo.line ? state.linkTo.col : cols - 1;
+                const float uy = std::min(top + look.baseline + line * 2, top + chh - line * 2);
+                w.color(0xFF62A6E8);
+                w.rect(edge(from), uy, edge(std::min(cols, to + 1)), uy + std::max(2.0f, line * 2));
+            }
+        }
+
         // Underlines and strikes, in runs.
         for (int x = 0; x < cols;) {
             const uint16_t attrs = cells[size_t(x)].style.attrs & (UNDERLINE | STRIKE);
@@ -444,6 +486,18 @@ std::vector<uint8_t> buildFrame(const Terminal &term, const Look &look, const Fr
         const float barTop = look.pad + (h - barH) * float(term.historySize() - back) / float(term.historySize());
         w.color(0x80FFFFFF & look.foreground);
         w.rect(float(width) - look.pad * 0.6f, barTop, float(width) - look.pad * 0.2f, barTop + barH);
+    }
+    if (!state.notice.empty()) { // what is going on, at the bottom right
+        size_t n = 0;
+        for (unsigned char c : state.notice) n += (c & 0xC0) != 0x80;
+        const float tw = float(n) * look.cellW, h = look.cellH * 1.3f;
+        const float r = float(width) - look.pad, b = float(height) - look.pad;
+        w.color(0xF0283040);
+        w.rect(r - tw - look.cellW * 2, b - h, r, b);
+        const int id = w.text(state.notice);
+        w.color(0xFFF2F4F7);
+        w.typeface(400, false);
+        w.textRun(id, 0, int(n), r - tw - look.cellW, b - h + look.baseline + (h - look.cellH) / 2);
     }
     if (overlay) {
         if (overlay->hidden) { // the screen kept to the space: nothing of it here

@@ -16,6 +16,8 @@ public:
     static constexpr int PAINT_VALUES = 40;
     static constexpr int DRAW_RECT = 42;
     static constexpr int DRAW_TEXT_RUN = 43;
+    static constexpr int DRAW_BITMAP = 44;
+    static constexpr int DATA_BITMAP = 101;
     static constexpr int DATA_TEXT = 102;
 
     // Paint bundle tags (rccore/PaintBundle.h); a command is tag | (upper << 16).
@@ -40,6 +42,10 @@ public:
 
     void rect(float left, float top, float right, float bottom);
     void textRun(int textId, int start, int end, float x, float y);
+
+    /** A picture, as an encoded file (PNG, JPEG) of width × height pixels; returns its id. */
+    int bitmap(const std::vector<uint8_t> &encoded, int width, int height);
+    void drawBitmap(int bitmapId, float left, float top, float right, float bottom);
 
     const std::vector<uint8_t> &bytes() const { return b_; }
     std::vector<uint8_t> take() { return std::move(b_); }

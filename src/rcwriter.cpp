@@ -81,6 +81,27 @@ void RcWriter::rect(float left, float top, float right, float bottom) {
     f32(bottom);
 }
 
+int RcWriter::bitmap(const std::vector<uint8_t> &encoded, int width, int height) {
+    const int id = nextId_++;
+    op(DATA_BITMAP);
+    i32(id);
+    i32(width);  // its type (the bits above 16): 0, an encoded file
+    i32(height); // its encoding: 0, the bytes here
+    i32(int32_t(encoded.size()));
+    b_.insert(b_.end(), encoded.begin(), encoded.end());
+    return id;
+}
+
+void RcWriter::drawBitmap(int bitmapId, float left, float top, float right, float bottom) {
+    op(DRAW_BITMAP);
+    i32(bitmapId);
+    f32(left);
+    f32(top);
+    f32(right);
+    f32(bottom);
+    i32(0); // no description
+}
+
 void RcWriter::textRun(int textId, int start, int end, float x, float y) {
     op(DRAW_TEXT_RUN);
     i32(textId);

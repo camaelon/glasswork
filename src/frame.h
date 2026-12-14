@@ -5,6 +5,7 @@
 #include "terminal.h"
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace glasswork {
@@ -33,6 +34,9 @@ struct FrameState {
     bool cursorOn = true; // the blink phase
     bool selected = false; // a selection, from selFrom to selTo (inclusive, in reading order)
     TextPos selFrom, selTo;
+    bool link = false;     // a path under the pointer, underlined: from linkFrom to linkTo
+    TextPos linkFrom, linkTo;
+    std::string notice;    // a word on what is going on (a file being fetched), at the bottom right
 };
 
 /**
@@ -61,6 +65,13 @@ struct Overlay {
 void shareButton(const Look &look, int width, float &l, float &t, float &r, float &b);
 /** The hide button's, left of it. */
 void hideButton(const Look &look, int width, float &l, float &t, float &r, float &b);
+
+/**
+ * A page of a file being viewed, fitted in width × height pixels on a dark ground; [label]
+ * (the page of how many) at the bottom, when there is one.
+ */
+std::vector<uint8_t> buildPage(const Look &look, const std::vector<uint8_t> &picture, int pictureW, int pictureH,
+                               int width, int height, const std::string &label);
 
 /** The document for the screen as it is now, sized width × height pixels. */
 std::vector<uint8_t> buildFrame(const Terminal &term, const Look &look, const FrameState &state,

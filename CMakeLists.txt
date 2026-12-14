@@ -35,10 +35,14 @@ add_library(glasswork-core STATIC
     src/frame.cpp
     src/rcwriter.cpp
     src/qr.cpp
+    src/links.cpp
+    src/pages.cpp
     src/pty.cpp
 )
 target_include_directories(glasswork-core PUBLIC src)
-if(NOT APPLE)
+if(APPLE)
+    target_link_libraries(glasswork-core PUBLIC "-framework CoreGraphics" "-framework ImageIO" "-framework CoreFoundation")
+else()
     target_link_libraries(glasswork-core PUBLIC util)
 endif()
 

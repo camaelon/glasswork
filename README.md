@@ -33,6 +33,16 @@ the code away. While it shows in a space, a second button beside it keeps the sc
 space (`--in-use`: from the start): the window says "In use" and shows nothing of it, and what
 is typed in the window still goes to the terminal.
 
+A path in the terminal's text that can be shown (a PDF, an image, a `.rc` document) is
+underlined under the pointer, and a click on it (a tap, in a space) opens the file in a viewer:
+a window of its own, or a panel beside the terminal when it shows in a space. Arrows, the
+wheel or a click turn a PDF's pages. With `--ssh HOST` the terminal is a session on another
+machine (`ssh HOST`, its connection shared), and the file is fetched from there with `scp`
+over that connection: nothing to set up on the other machine, whose programs only have to
+print the path (absolute, or from the home; in a local session, also from where the program
+in front is). While a program has the mouse, Cmd-click opens a path. `--view FILE` is the
+viewer alone.
+
 For testing: `--snapshot FILE --after S` writes the window as a PNG and quits;
 `--type 'TEXT@S'` types TEXT S seconds in (`\n \r \t \e \xNN`); `--drag X1,Y1,X2,Y2@S`,
 `--click X,Y,N@S`, `--resize COLSxROWS@S` and `--print-selection@S` script the mouse, the

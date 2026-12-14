@@ -12,6 +12,11 @@
 //   --type TEXT@S         type TEXT S seconds in (\n, \r, \e, \t and \xNN understood); repeatable
 //   --space HOST:PORT     no window: show the screens in an rcspace (and take its input)
 //   --share               show the connection code at once (as the button at the top right does)
+//   --ssh HOST            a session on another machine (ssh HOST), its connection shared: a path
+//                         clicked in its text is fetched from there and shown
+//   --view FILE           no terminal: show a file (a PDF's pages, an image, a .rc document), in a
+//                         window or, with --space, as a panel (--title NAME; --listen: in the
+//                         space that connects to the port it says)
 //   --in-use              shown in a space, the window says "In use" and keeps the screen to it
 //                         (as the second button does, there while it is shown in a space)
 //
@@ -25,6 +30,8 @@
 // Up / Down and the wheel scroll back, Cmd-Q quits.
 
 #include "frame.h"
+#include "links.h"
+#include "pages.h"
 #include "pty.h"
 #include "terminal.h"
 
@@ -57,8 +64,15 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <csignal>
+#include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#include <mach-o/dyld.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -184,6 +198,7 @@ void putStr(std::vector<uint8_t> &b, const std::string &s) {
 
 enum SpaceType : uint8_t {
     S_HELLO = 1, S_DOC = 2, S_TITLE = 3, S_CLIPBOARD = 4, S_BELL = 5,
+    S_OPEN = 6, // i32 port: another program of ours waits there, to be shown beside this one
     S_WELCOME = 20, S_KEY = 21, S_CHAR = 22, S_BUTTON = 23, S_MOVE = 24, S_SCROLL = 25, S_FOCUS = 26, S_RESIZE = 27, S_PASTE = 28,
 };
 
@@ -455,9 +470,12 @@ void play(std::vector<uint8_t> bytes) {
     initDocument();
 }
 
+void updateHover();
+
 void buildAndPlay() {
     int fw, fh;
     surfaceSize(fw, fh);
+    updateHover(); // the text under the pointer may have changed
     const auto t0 = std::chrono::steady_clock::now();
     Overlay overlay;
     if (window) overlay = overlayNow(fw, fh);
@@ -806,6 +824,232 @@ void selectAll() {
     dirty = true;
 }
 
+
+// ── Files shown beside the terminal ──────────────────────────────────────────────────────
+//
+// A path in the terminal's text that can be shown (a PDF, an image, a RemoteCompose document)
+// is underlined under the pointer; a click on it (a tap, in a space) fetches the file (from
+// the machine of an --ssh session, over its connection) and opens it in a viewer: another
+// glasswork (--view), in a window of its own or, when the terminal shows in a space, as a
+// panel beside it.
+
+std::string sshHost;     // --ssh: the machine the session is on
+std::string sshControl;  // its shared connection's socket: copies go through it, with no login of their own
+std::string spaceGiven;  // --space: where the space is, for the viewers too
+std::mutex noticeLock;
+std::string noticeText;
+double noticeUntil = 0;
+std::atomic<bool> noticeChanged{false};
+bool pointerIn = false;  // the pointer has been over the screen
+
+/** A word at the bottom right of the screen, for [seconds] (0: until the next). */
+void notice(const std::string &text, double seconds) {
+    {
+        std::lock_guard<std::mutex> lock(noticeLock);
+        noticeText = text;
+        noticeUntil = seconds > 0 ? now() + seconds : 0;
+    }
+    noticeChanged = true;
+    if (window) glfwPostEmptyEvent();
+}
+
+/** The notice as it is now, into the frame's state: called by the loops. */
+void syncNotice() {
+    std::lock_guard<std::mutex> lock(noticeLock);
+    if (noticeUntil > 0 && now() > noticeUntil) {
+        noticeText.clear();
+        noticeUntil = 0;
+        noticeChanged = true;
+    }
+    if (noticeChanged.exchange(false) && frameState.notice != noticeText) {
+        frameState.notice = noticeText;
+        dirty = true;
+    }
+}
+
+/** Runs a command to its end; what it wrote (output and errors) in [output]. Its exit status, -1 if it could not run. */
+int runCommand(const std::vector<std::string> &argv, std::string *output) {
+    int fds[2];
+    if (pipe(fds) != 0) return -1;
+    std::vector<char *> args;
+    for (const std::string &a : argv) args.push_back(const_cast<char *>(a.c_str()));
+    args.push_back(nullptr);
+    const pid_t pid = fork();
+    if (pid < 0) { close(fds[0]); close(fds[1]); return -1; }
+    if (pid == 0) {
+        dup2(fds[1], 1);
+        dup2(fds[1], 2);
+        const int null = open("/dev/null", O_RDONLY);
+        if (null >= 0) dup2(null, 0);
+        for (int fd = 3; fd < 1024; fd++) close(fd);
+        execvp(args[0], args.data());
+        _exit(127);
+    }
+    close(fds[1]);
+    char buffer[4096];
+    for (;;) {
+        const ssize_t n = ::read(fds[0], buffer, sizeof buffer);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        if (output) output->append(buffer, size_t(n));
+    }
+    close(fds[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/** Starts a program of its own (not our child); [readFd], if asked for, reads what it writes. */
+bool spawnDetached(const std::vector<std::string> &argv, int *readFd) {
+    int fds[2] = {-1, -1};
+    if (readFd && pipe(fds) != 0) return false;
+    std::vector<char *> args;
+    for (const std::string &a : argv) args.push_back(const_cast<char *>(a.c_str()));
+    args.push_back(nullptr);
+    const pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        setsid();
+        if (fork() != 0) _exit(0);
+        if (readFd) dup2(fds[1], 1);
+        for (int fd = 3; fd < 1024; fd++) close(fd);
+        execv(args[0], args.data());
+        _exit(127);
+    }
+    if (readFd) {
+        close(fds[1]);
+        *readFd = fds[0];
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    return true;
+}
+
+/** This program's own file. */
+std::string selfPath() {
+    char buffer[4096];
+#ifdef __APPLE__
+    uint32_t size = sizeof buffer;
+    if (_NSGetExecutablePath(buffer, &size) == 0) {
+        char real[PATH_MAX];
+        return realpath(buffer, real) ? real : buffer;
+    }
+#else
+    const ssize_t n = readlink("/proc/self/exe", buffer, sizeof buffer - 1);
+    if (n > 0) return std::string(buffer, size_t(n));
+#endif
+    return "glasswork";
+}
+
+/** A path written in a local session, as a file here: from the home, or from where the program in front is. */
+std::string localPath(const std::string &written, int ptyFd) {
+    if (written.rfind("~/", 0) == 0) {
+        const char *home = getenv("HOME");
+        return std::string(home ? home : "") + written.substr(1);
+    }
+    if (!written.empty() && written[0] == '/') return written;
+#ifdef __APPLE__
+    const pid_t front = tcgetpgrp(ptyFd);
+    proc_vnodepathinfo info;
+    if (front > 0 && proc_pidinfo(front, PROC_PIDVNODEPATHINFO, 0, &info, sizeof info) > 0) {
+        return std::string(info.pvi_cdir.vip_path) + "/" + written;
+    }
+#else
+    char link[64], dir[4096];
+    snprintf(link, sizeof link, "/proc/%d/cwd", int(tcgetpgrp(ptyFd)));
+    const ssize_t n = readlink(link, dir, sizeof dir - 1);
+    if (n > 0) return std::string(dir, size_t(n)) + "/" + written;
+#endif
+    return written;
+}
+
+/** Fetches the file a path names and opens it in a viewer; says how it goes in the notice. */
+void openLink(const std::string &written) {
+    static std::atomic<bool> busy{false};
+    if (busy.exchange(true)) return;
+    const std::string host = sshHost, control = sshControl;
+    const int ptyFd = pty.fd();
+    // Where the viewer shows: in the space we were started for, in the one that read our
+    // code (asked to connect to the viewer too), or in a window.
+    const std::string space = window ? "" : spaceGiven;
+    const bool inSpace = window && spaceFd >= 0;
+    std::thread([=] {
+        const size_t slash = written.rfind('/');
+        const std::string name = slash == std::string::npos ? written : written.substr(slash + 1);
+        std::string local;
+        if (!host.empty()) {
+            notice("Fetching " + name + " ...", 0);
+            const char *tmp = getenv("TMPDIR");
+            std::string dir = tmp && *tmp ? tmp : "/tmp";
+            while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+            dir += "/glasswork-view";
+            mkdir(dir.c_str(), 0700);
+            static std::atomic<int> count{0};
+            local = dir + "/" + std::to_string(getpid()) + "-" + std::to_string(++count) + "-" + name;
+            std::string out;
+            const int rc = runCommand({"scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ControlPath=" + control,
+                                       host + ":" + written, local}, &out);
+            if (rc != 0) {
+                // The last line of what scp said, without its own name.
+                while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+                std::string why = out.substr(out.rfind('\n') == std::string::npos ? 0 : out.rfind('\n') + 1);
+                if (why.rfind("scp: ", 0) == 0) why = why.substr(5);
+                if (why.empty()) why = "could not be fetched";
+                if (why.size() > 70) why = why.substr(0, 70);
+                notice(name + ": " + why, 6);
+                std::cerr << "glasswork: " << written << " from " << host << ": " << out << "\n";
+                busy = false;
+                return;
+            }
+        } else {
+            local = localPath(written, ptyFd);
+            if (access(local.c_str(), R_OK) != 0) {
+                notice("Not found: " + written, 5);
+                busy = false;
+                return;
+            }
+        }
+        std::vector<std::string> argv = {selfPath(), "--view", local, "--title", name};
+        bool ok = false;
+        if (inSpace) {
+            // The viewer waits on a port of its own, and says which: the space is asked to connect there.
+            argv.push_back("--listen");
+            int fd = -1;
+            if (spawnDetached(argv, &fd)) {
+                std::string line;
+                pollfd p{fd, POLLIN, 0};
+                char c;
+                while (line.size() < 64 && poll(&p, 1, 5000) > 0 && ::read(fd, &c, 1) == 1 && c != '\n') line += c;
+                close(fd);
+                int port = 0;
+                if (sscanf(line.c_str(), "port %d", &port) == 1 && port > 0) {
+                    std::vector<uint8_t> b;
+                    putI32(b, port);
+                    spaceSend(S_OPEN, b);
+                    ok = true;
+                }
+            }
+        } else {
+            if (!space.empty()) { argv.push_back("--space"); argv.push_back(space); }
+            ok = spawnDetached(argv, nullptr);
+        }
+        notice(ok ? "" : name + ": the viewer did not start", ok ? 0 : 5);
+        busy = false;
+    }).detach();
+}
+
+/** The path under the pointer, underlined (none while the program has the mouse, or a selection is dragged). */
+void updateHover() {
+    Link link;
+    if (term && pointerIn && !sel.dragging && !term->mouseMode()) link = pathAt(*term, posAt(mouseX, mouseY));
+    const bool same = link.found == frameState.link && (!link.found || (link.from == frameState.linkFrom && link.to == frameState.linkTo));
+    if (same) return;
+    frameState.link = link.found;
+    frameState.linkFrom = link.from;
+    frameState.linkTo = link.to;
+    dirty = true;
+}
+
 void reportMouse(int button, bool press, int mods, bool motion) {
     int col, row;
     cellAt(mouseX, mouseY, col, row);
@@ -827,10 +1071,21 @@ void onMouseButton(GLFWwindow *, int button, int action, int mods) {
     const int xb = button == GLFW_MOUSE_BUTTON_LEFT ? 0 : button == GLFW_MOUSE_BUTTON_MIDDLE ? 1 : 2;
     mouseHeld[xb] = action == GLFW_PRESS;
     // The program has the mouse when it asks for it, unless Shift is held: then it selects.
-    const bool selecting = sel.dragging || !term->mouseMode() || (mods & GLFW_MOD_SHIFT);
+    // (Or Cmd: to open a path the program's own mouse handling would take the click from.)
+    const bool selecting = sel.dragging || !term->mouseMode() || (mods & (GLFW_MOD_SHIFT | GLFW_MOD_SUPER));
     if (xb == 0 && selecting) {
-        if (action == GLFW_PRESS) startSelection(posAt(mouseX, mouseY));
-        else sel.dragging = false;
+        static TextPos pressed;
+        if (action == GLFW_PRESS) {
+            pressed = posAt(mouseX, mouseY);
+            startSelection(pressed);
+        } else {
+            sel.dragging = false;
+            // A click with no drag, on a path: the file is opened.
+            if (sel.clicks == 1 && !frameState.selected && posAt(mouseX, mouseY) == pressed) {
+                const Link link = pathAt(*term, pressed);
+                if (link.found) openLink(link.path);
+            }
+        }
         return;
     }
     if (term->mouseMode()) reportMouse(xb, action == GLFW_PRESS, mods, false);
@@ -874,7 +1129,9 @@ void onCursor(GLFWwindow *, double x, double y) {
     cellAt(mouseX, mouseY, c0, r0);
     mouseX = x;
     mouseY = y;
+    pointerIn = true;
     cellAt(x, y, c1, r1);
+    if (c0 != c1 || r0 != r1) updateHover();
     if (sel.dragging) {
         // Past the top or bottom of the window, the history scrolls under the selection.
         int w, h;
@@ -1113,6 +1370,7 @@ int runSpace(const std::string &address, int cols, int rows, const std::vector<s
     char buffer[65536];
     while (!ended && !spaceGone) {
         const double t0 = now();
+        syncNotice();
         const int wait = int(std::max(0.0, std::min(blinkAt, t0 + 0.25) - t0) * 1000) + 1;
         pollfd fds[2] = {{pty.fd(), POLLIN, 0}, {spaceFd, POLLIN, 0}};
         poll(fds, 2, wait);
@@ -1170,6 +1428,259 @@ int runSpace(const std::string &address, int cols, int rows, const std::vector<s
 
 } // namespace
 
+
+// ── The viewer: a file's pages, in a window or as a panel in a space ─────────────────────
+
+struct Viewer {
+    Pages pages;
+    std::vector<uint8_t> document; // a RemoteCompose file, shown as it is
+    int page = 0;
+    int w = 0, h = 0;              // the document's size, pixels
+    std::string title;
+    bool dirty = true;
+    double wheel = 0;
+    PageImage shown;               // the page drawn last, and for what
+    int shownPage = -1, shownSide = 0;
+} viewer;
+
+constexpr int VIEW_SIDE = 1556; // a page's longer side in a space, pixels (A4: 1100 × 1556)
+
+void viewerTurn(int by) {
+    const int to = std::clamp(viewer.page + by, 0, std::max(0, viewer.pages.count() - 1));
+    if (to == viewer.page) return;
+    viewer.page = to;
+    viewer.dirty = true;
+}
+
+void viewerKey(int key, int action) {
+    if (action == GLFW_RELEASE) return;
+    switch (key) {
+    case GLFW_KEY_RIGHT: case GLFW_KEY_DOWN: case GLFW_KEY_PAGE_DOWN: case GLFW_KEY_SPACE: case GLFW_KEY_ENTER: viewerTurn(1); break;
+    case GLFW_KEY_LEFT: case GLFW_KEY_UP: case GLFW_KEY_PAGE_UP: case GLFW_KEY_BACKSPACE: viewerTurn(-1); break;
+    case GLFW_KEY_HOME: viewerTurn(-viewer.page); break;
+    case GLFW_KEY_END: viewerTurn(viewer.pages.count()); break;
+    case GLFW_KEY_ESCAPE: case GLFW_KEY_Q:
+        if (window) glfwSetWindowShouldClose(window, GLFW_TRUE);
+        else ended = true;
+        break;
+    default: break;
+    }
+}
+
+void viewerScroll(double dy) {
+    viewer.wheel += dy;
+    if (viewer.wheel <= -1) { viewerTurn(1); viewer.wheel = 0; }
+    else if (viewer.wheel >= 1) { viewerTurn(-1); viewer.wheel = 0; }
+}
+
+/** A click at [x] of the width: the page before in its left third, else the next. */
+void viewerClick(double x) { viewerTurn(x < 1.0 / 3 ? -1 : 1); }
+
+std::string viewerTitle() {
+    return viewer.pages.count() > 1 ? viewer.title + " · " + std::to_string(viewer.page + 1) + " / " + std::to_string(viewer.pages.count()) : viewer.title;
+}
+
+/** The document for the page shown, in the viewer's size. */
+std::vector<uint8_t> viewerDoc() {
+    if (!viewer.document.empty()) return viewer.document;
+    const double a = viewer.pages.aspect(viewer.page);
+    // The page's longer side once it fits.
+    const double fitW = std::min(double(viewer.w), double(viewer.h) * a), fitH = fitW / a;
+    const int side = std::clamp(int(std::lround(std::max(fitW, fitH))), 64, 4096);
+    if (viewer.shownPage != viewer.page || viewer.shownSide != side) {
+        viewer.shown = viewer.pages.render(viewer.page, side);
+        viewer.shownPage = viewer.page;
+        viewer.shownSide = side;
+    }
+    const std::string label = viewer.pages.count() > 1 ? std::to_string(viewer.page + 1) + " / " + std::to_string(viewer.pages.count()) : "";
+    return buildPage(look, viewer.shown.bytes, viewer.shown.width, viewer.shown.height, viewer.w, viewer.h, label);
+}
+
+/** Shows [file]: in the space at [spaceAddress], in one that connects to us ([listen]), or in a window. */
+int runViewer(const std::string &file, const std::string &title, const std::string &spaceAddress, bool listen, bool cpu,
+              const std::string &snapshot) {
+    viewer.title = title.empty() ? file.substr(file.rfind('/') == std::string::npos ? 0 : file.rfind('/') + 1) : title;
+    const bool rc = file.size() > 3 && file.compare(file.size() - 3, 3, ".rc") == 0;
+    double aspect = 1;
+    if (rc) {
+        std::ifstream in(file, std::ios::binary);
+        viewer.document.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        rccore::CoreDocument doc;
+        rccore::WireBuffer buffer(viewer.document.data(), viewer.document.size());
+        bool ok = false;
+        try { ok = !viewer.document.empty() && doc.initFromBuffer(buffer); } catch (const std::exception &) {}
+        if (!ok || doc.getWidth() <= 0 || doc.getHeight() <= 0) {
+            std::cerr << "glasswork: " << file << " is not a RemoteCompose document that can be read\n";
+            return 1;
+        }
+        viewer.w = doc.getWidth();
+        viewer.h = doc.getHeight();
+    } else {
+        if (!viewer.pages.open(file)) {
+            std::cerr << "glasswork: " << file << " " << viewer.pages.error() << "\n";
+            return 1;
+        }
+        aspect = viewer.pages.aspect(0);
+        viewer.w = aspect >= 1 ? VIEW_SIDE : int(std::lround(VIEW_SIDE * aspect));
+        viewer.h = aspect >= 1 ? int(std::lround(VIEW_SIDE / aspect)) : VIEW_SIDE;
+    }
+
+    if (listen || !spaceAddress.empty()) {
+        signal(SIGPIPE, SIG_IGN);
+        uint8_t type = 0;
+        std::vector<uint8_t> payload;
+        std::vector<uint8_t> hello;
+        putStr(hello, "glasswork");
+        putI32(hello, 1);
+        if (listen) {
+            // A port of our own, said on the output; the space connects, and greets first.
+            const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            sockaddr_in a{};
+            a.sin_family = AF_INET;
+            a.sin_addr.s_addr = htonl(INADDR_ANY);
+            socklen_t len = sizeof a;
+            if (fd < 0 || ::bind(fd, reinterpret_cast<sockaddr *>(&a), sizeof a) != 0 || ::listen(fd, 1) != 0
+                || getsockname(fd, reinterpret_cast<sockaddr *>(&a), &len) != 0) return 1;
+            printf("port %d\n", int(ntohs(a.sin_port)));
+            fflush(stdout);
+            pollfd p{fd, POLLIN, 0};
+            if (poll(&p, 1, 20000) <= 0) return 1;
+            const int c = ::accept(fd, nullptr, nullptr);
+            ::close(fd);
+            if (c < 0) return 1;
+            int one = 1;
+            setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+#ifdef SO_NOSIGPIPE
+            setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+            spaceFd = c;
+            if (!spaceRead(type, payload) || type != S_WELCOME) return 1;
+            spaceSend(S_HELLO, hello);
+        } else {
+            if (!spaceConnect(spaceAddress)) {
+                std::cerr << "glasswork: no rcspace at " << spaceAddress << "\n";
+                return 1;
+            }
+            spaceSend(S_HELLO, hello);
+            if (!spaceRead(type, payload) || type != S_WELCOME) return 1;
+        }
+        double mx = 0;
+        std::string titled;
+        while (!ended) {
+            if (viewer.dirty) {
+                viewer.dirty = false;
+                const auto doc = viewerDoc();
+                std::vector<uint8_t> b;
+                b.reserve(doc.size() + 8);
+                putI32(b, viewer.w);
+                putI32(b, viewer.h);
+                b.insert(b.end(), doc.begin(), doc.end());
+                spaceSend(S_DOC, b);
+                if (titled != viewerTitle()) {
+                    titled = viewerTitle();
+                    std::vector<uint8_t> t;
+                    putStr(t, titled);
+                    spaceSend(S_TITLE, t);
+                }
+            }
+            if (ended || !spaceRead(type, payload)) break;
+            const uint8_t *p = payload.data(), *end = p + payload.size();
+            switch (type) {
+            case S_KEY: {
+                const int key = getI32(p, end);
+                getI32(p, end);
+                viewerKey(key, getI32(p, end));
+                break;
+            }
+            case S_MOVE: mx = getF32(p, end); break;
+            case S_BUTTON: {
+                const int button = getI32(p, end), action = getI32(p, end);
+                if (button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_PRESS) viewerClick(mx / std::max(1, viewer.w));
+                break;
+            }
+            case S_SCROLL: {
+                getF32(p, end);
+                viewerScroll(getF32(p, end));
+                break;
+            }
+            default: break; // its size is the page's, not the space's to ask
+            }
+        }
+        return 0;
+    }
+
+    if (!glfwInit()) return 1;
+    glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 2);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 1);
+    window = glfwCreateWindow(600, 800, viewerTitle().c_str(), nullptr, nullptr);
+    if (!window) return 1;
+    float sx = 1, sy = 1;
+    glfwGetWindowContentScale(window, &sx, &sy);
+    pixelScale = sx;
+    measure();
+    // The page's size in points, within the screen.
+    double ww = viewer.w / sx, wh = viewer.h / sx;
+    if (const GLFWvidmode *mode = glfwGetVideoMode(glfwGetPrimaryMonitor())) {
+        const double fit = std::min({1.0, mode->height * 0.85 / wh, mode->width * 0.85 / ww});
+        ww *= fit;
+        wh *= fit;
+    }
+    glfwSetWindowSize(window, int(std::lround(ww)), int(std::lround(wh)));
+    if (!rc) glfwSetWindowAspectRatio(window, int(std::lround(ww)), int(std::lround(wh)));
+    glfwShowWindow(window);
+    glfwMakeContextCurrent(window);
+    glfwSwapInterval(1);
+#ifdef __APPLE__
+    if (!cpu) g.backend = MetalRenderBackend::Create(window);
+#endif
+    if (!g.backend) g.backend = std::make_unique<CpuRenderBackend>();
+    glfwSetKeyCallback(window, [](GLFWwindow *, int key, int, int action, int) { viewerKey(key, action); });
+    glfwSetScrollCallback(window, [](GLFWwindow *, double, double dy) { viewerScroll(dy); });
+    glfwSetMouseButtonCallback(window, [](GLFWwindow *w, int button, int action, int) {
+        if (button != GLFW_MOUSE_BUTTON_LEFT || action != GLFW_PRESS) return;
+        double x, y;
+        int ww, wh;
+        glfwGetCursorPos(w, &x, &y);
+        glfwGetWindowSize(w, &ww, &wh);
+        viewerClick(x / std::max(1, ww));
+    });
+    glfwSetFramebufferSizeCallback(window, [](GLFWwindow *, int, int) { viewer.dirty = true; });
+    std::string titled = viewerTitle();
+    while (!glfwWindowShouldClose(window)) {
+        if (viewer.dirty) {
+            viewer.dirty = false;
+            int fw, fh;
+            glfwGetFramebufferSize(window, &fw, &fh);
+            if (fw > 0 && fh > 0) {
+                if (viewer.document.empty()) viewer.w = fw, viewer.h = fh;
+                g.backend->onFramebufferResize(fw, fh);
+                play(viewerDoc());
+                ensureSurface(fw, fh);
+                renderFrame(0);
+                if (!snapshot.empty()) { // for testing: the first page drawn, kept, and no more
+                    std::cerr << (saveSnapshot(snapshot) ? "snapshot: " : "snapshot failed: ") << snapshot << "\n";
+                    break;
+                }
+                g.backend->present();
+                glfwSwapBuffers(window);
+            }
+            if (titled != viewerTitle()) {
+                titled = viewerTitle();
+                glfwSetWindowTitle(window, titled.c_str());
+            }
+        }
+        glfwWaitEventsTimeout(0.5);
+    }
+    g.paintCtx.reset();
+    g.context.reset();
+    g.doc.reset();
+    g.backend.reset();
+    glfwDestroyWindow(window);
+    glfwTerminate();
+    return 0;
+}
+
 int main(int argc, char **argv) {
     int cols = 100, rows = 30;
     bool cpu = false;
@@ -1183,6 +1694,8 @@ int main(int argc, char **argv) {
     std::vector<std::string> program;
     std::string spaceAddress;
     bool share = false;
+    std::string viewFile, viewTitle;
+    bool viewListen = false;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
         auto next = [&] { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
@@ -1197,6 +1710,10 @@ int main(int argc, char **argv) {
         else if (a == "--bench") benchRuns = std::stoi(next());
         else if (a == "--space") spaceAddress = next();
         else if (a == "--share") share = true;
+        else if (a == "--ssh") sshHost = next();
+        else if (a == "--view") viewFile = next();
+        else if (a == "--title") viewTitle = next();
+        else if (a == "--listen") viewListen = true;
         else if (a == "--in-use") screenHidden = true;
         else if (a == "--type") {
             const std::string v = next();
@@ -1222,6 +1739,20 @@ int main(int argc, char **argv) {
         }
     }
     if (!recordDir.empty()) std::system(("mkdir -p '" + recordDir + "'").c_str());
+    if (!viewFile.empty()) return runViewer(viewFile, viewTitle, spaceAddress, viewListen, cpu, snapshot);
+    if (!sshHost.empty()) {
+        // The session, on a connection others can share: the files it names are copied over it.
+        const char *home = getenv("HOME");
+        const std::string dir = std::string(home ? home : "") + "/.ssh";
+        mkdir(dir.c_str(), 0700);
+        sshControl = dir + "/glasswork-%C";
+        std::vector<std::string> ssh = {"ssh", "-o", "ControlMaster=auto", "-o", "ControlPath=" + sshControl, "-o", "ControlPersist=60"};
+        if (!program.empty()) ssh.push_back("-t");
+        ssh.push_back(sshHost);
+        ssh.insert(ssh.end(), program.begin(), program.end());
+        program = ssh;
+    }
+    spaceGiven = spaceAddress;
     if (!spaceAddress.empty()) return runSpace(spaceAddress, cols, rows, program, typed);
 
     if (!glfwInit()) return 1;
@@ -1294,6 +1825,7 @@ int main(int argc, char **argv) {
         const double t0 = now();
         const double wait = std::max(0.0, std::min(blinkAt, t0 + 0.25) - t0);
         glfwWaitEventsTimeout(std::max(wait, 0.001));
+        syncNotice();
 
         std::string input;
         {
