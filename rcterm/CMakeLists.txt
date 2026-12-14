@@ -34,6 +34,7 @@ add_library(rcterm-core STATIC
     src/terminal.cpp
     src/frame.cpp
     src/rcwriter.cpp
+    src/qr.cpp
     src/pty.cpp
 )
 target_include_directories(rcterm-core PUBLIC src)

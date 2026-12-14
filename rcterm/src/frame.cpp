@@ -187,8 +187,105 @@ uint32_t Look::resolve(const Color &c, bool fg) const {
     return foreground;
 }
 
+void shareButton(const Look &look, int width, float &l, float &t, float &r, float &b) {
+    const float side = std::round(look.cellH * 1.15f);
+    r = float(width) - look.pad;
+    l = r - side;
+    t = std::round(look.pad * 0.5f);
+    b = t + side;
+}
+
+void hideButton(const Look &look, int width, float &l, float &t, float &r, float &b) {
+    shareButton(look, width, l, t, r, b);
+    const float step = (r - l) + std::round(look.pad * 0.5f);
+    l -= step;
+    r -= step;
+}
+
+namespace {
+
+/** The hide button: a screen, blank (lit) when the window keeps its screen to the space. */
+void drawHideButton(RcWriter &w, const Look &look, int width, bool hidden) {
+    float l, t, r, b;
+    hideButton(look, width, l, t, r, b);
+    const uint32_t ground = hidden ? 0xFF1E7FA8 : 0xE0283040;
+    const uint32_t ink = hidden ? 0xFFFFFFFF : 0xFFB4BECB;
+    w.color(ground);
+    w.rect(l, t, r, b);
+    const float u = (r - l) / 9;
+    // A screen's outline on its foot; its lines of text when it shows them.
+    w.color(ink);
+    w.rect(l + 1.5f * u, t + 2 * u, r - 1.5f * u, t + 6 * u);
+    w.rect(l + 3.5f * u, t + 6.6f * u, r - 3.5f * u, t + 7.2f * u);
+    w.color(ground);
+    w.rect(l + 2.1f * u, t + 2.6f * u, r - 2.1f * u, t + 5.4f * u);
+    if (!hidden) {
+        w.color(ink);
+        w.rect(l + 2.7f * u, t + 3.1f * u, r - 3.5f * u, t + 3.6f * u);
+        w.rect(l + 2.7f * u, t + 4.3f * u, r - 2.7f * u, t + 4.8f * u);
+    }
+}
+
+/** The share button: three finder squares, as a code's corners. */
+void drawShareButton(RcWriter &w, const Look &look, int width, bool lit) {
+    float l, t, r, b;
+    shareButton(look, width, l, t, r, b);
+    const uint32_t ground = lit ? 0xFF1E7FA8 : 0xE0283040;
+    const uint32_t ink = lit ? 0xFFFFFFFF : 0xFFB4BECB;
+    w.color(ground);
+    w.rect(l, t, r, b);
+    const float u = (r - l) / 9; // a 7 × 7 grid of it inside, one of margin
+    auto finder = [&](float x, float y) {
+        w.color(ink);
+        w.rect(x, y, x + 3 * u, y + 3 * u);
+        w.color(ground);
+        w.rect(x + u * 0.8f, y + u * 0.8f, x + u * 2.2f, y + u * 2.2f);
+    };
+    finder(l + u, t + u);
+    finder(l + 5 * u, t + u);
+    finder(l + u, t + 5 * u);
+    w.color(ink);
+    w.rect(l + 5.5f * u, t + 5.5f * u, l + 7.5f * u, t + 7.5f * u);
+}
+
+/** A line of text centered on [cx], its baseline at [y]. */
+void drawCentered(RcWriter &w, const Look &look, const std::string &text, float cx, float y, uint32_t color) {
+    if (text.empty()) return;
+    const int id = w.text(text);
+    w.color(color);
+    w.typeface(400, false);
+    w.textRun(id, 0, int(text.size()), std::round(cx - float(text.size()) * look.cellW / 2), y); // ASCII: one unit a character
+}
+
+/** The connection code: the screen dimmed, the code on a white card (its quiet zone), its captions under it. */
+void drawCode(RcWriter &w, const Look &look, const Overlay &o, int width, int height) {
+    const QrCode &q = *o.code;
+    const float m = o.module;
+    const float side = m * float(q.size + 2 * Overlay::QUIET);
+    const float captions = look.cellH * (o.caption2.empty() ? 1.6f : 2.8f);
+    const float l = std::round((float(width) - side) / 2), t = std::round((float(height) - side - captions) / 2);
+    w.color(0xD0000000);
+    w.rect(0, 0, float(width), float(height));
+    w.color(0xFFFFFFFF);
+    w.rect(l, t, l + side, t + side);
+    w.color(0xFF000000);
+    for (int y = 0; y < q.size; y++) {
+        for (int x = 0; x < q.size;) { // runs of dark modules, one rectangle each
+            if (!q.dark(x, y)) { x++; continue; }
+            int end = x + 1;
+            while (end < q.size && q.dark(end, y)) end++;
+            w.rect(l + m * float(x + Overlay::QUIET), t + m * float(y + Overlay::QUIET), l + m * float(end + Overlay::QUIET), t + m * float(y + Overlay::QUIET + 1));
+            x = end;
+        }
+    }
+    drawCentered(w, look, o.caption, float(width) / 2, t + side + look.cellH * 1.3f, 0xFFF2F4F7);
+    drawCentered(w, look, o.caption2, float(width) / 2, t + side + look.cellH * 2.5f, 0xFF9AA5B4);
+}
+
+} // namespace
+
 std::vector<uint8_t> buildFrame(const Terminal &term, const Look &look, const FrameState &state,
-                                int width, int height) {
+                                int width, int height, const Overlay *overlay) {
     RcWriter w;
     w.header(width, height);
     w.paint(RcWriter::textPaint(look.fontSize));
@@ -347,6 +444,17 @@ std::vector<uint8_t> buildFrame(const Terminal &term, const Look &look, const Fr
         const float barTop = look.pad + (h - barH) * float(term.historySize() - back) / float(term.historySize());
         w.color(0x80FFFFFF & look.foreground);
         w.rect(float(width) - look.pad * 0.6f, barTop, float(width) - look.pad * 0.2f, barTop + barH);
+    }
+    if (overlay) {
+        if (overlay->hidden) { // the screen kept to the space: nothing of it here
+            w.color(look.background);
+            w.rect(0, 0, float(width), float(height));
+            drawCentered(w, look, "In use", float(width) / 2, float(height) / 2, 0xFFF2F4F7);
+            drawCentered(w, look, "Shown on the glasses", float(width) / 2, float(height) / 2 + look.cellH * 1.3f, 0xFF9AA5B4);
+        }
+        if (overlay->code && overlay->code->size > 0) drawCode(w, look, *overlay, width, height);
+        if (overlay->button) drawShareButton(w, look, width, overlay->lit);
+        if (overlay->hideButton) drawHideButton(w, look, width, overlay->hidden);
     }
     return w.take();
 }

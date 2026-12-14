@@ -11,6 +11,14 @@
 //   --snapshot FILE       write the window to FILE (PNG) and quit, after --after S seconds (3)
 //   --type TEXT@S         type TEXT S seconds in (\n, \r, \e, \t and \xNN understood); repeatable
 //   --space HOST:PORT     no window: show the screens in an rcspace (and take its input)
+//   --share               show the connection code at once (as the button at the top right does)
+//   --in-use              shown in a space, the window says "In use" and keeps the screen to it
+//                         (as the second button does, there while it is shown in a space)
+//
+// The button at the top right shows a connection code (a QR code, RCP:HOST[:PORT]/MM: this
+// computer's address and the code's size on the screen): glasses running rcspace read it,
+// connect here, and show the terminal as a panel, while the window goes on. The button again
+// takes it back.
 //
 // Keys: as a terminal's. Drag to select (double-click a word, triple-click a line; Shift when
 // the program has the mouse), Cmd-C copies, Cmd-A selects all, Cmd-V pastes, Cmd-+ / Cmd-- / Cmd-0 change the text size, Shift-Page
@@ -42,6 +50,8 @@
 #include <GLFW/glfw3.h>
 
 #include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -125,7 +135,8 @@ void gridFor(int widthPx, int heightPx, int &cols, int &rows) {
 
 // ── The host: a window of our own, or a panel of an rcspace ─────────────────────────────
 
-int spaceFd = -1;             // the connection to the space, in --space
+std::atomic<int> spaceFd{-1}; // the connection to the space: in --space, or one that read our code
+std::atomic<bool> spaceLeft{false}; // a space that read our code went (the window goes on)
 int spaceW = 0, spaceH = 0;   // the panel's size there, pixels
 std::mutex spaceLock;
 
@@ -148,7 +159,13 @@ void spaceSend(uint8_t type, const std::vector<uint8_t> &payload) {
         const ssize_t w = ::send(spaceFd, b.data() + at, b.size() - at, 0);
         if (w <= 0) {
             if (w < 0 && errno == EINTR) continue;
-            ended = true;
+            if (window) { // a space beside the window: it went, the window goes on
+                const int fd = spaceFd.exchange(-1);
+                if (fd >= 0) { ::shutdown(fd, SHUT_RDWR); ::close(fd); }
+                spaceLeft = true;
+            } else {
+                ended = true;
+            }
             return;
         }
         at += size_t(w);
@@ -191,13 +208,229 @@ void setClipboard(const std::string &text) {
     }
 }
 
+std::string lastTitle = "rcterm";
+
 void setTitle(const std::string &title) {
-    if (window) glfwSetWindowTitle(window, (title.empty() ? "rcterm" : title).c_str());
-    else {
+    lastTitle = title.empty() ? "rcterm" : title;
+    if (window) glfwSetWindowTitle(window, lastTitle.c_str());
+    if (!window || spaceFd >= 0) {
         std::vector<uint8_t> b;
-        putStr(b, title.empty() ? "rcterm" : title);
+        putStr(b, lastTitle);
         spaceSend(S_TITLE, b);
     }
+}
+
+// ── The connection code: the terminal brought to a space that reads it ──────────────────
+
+constexpr int SHARE_PORT = 47910;   // where we wait for the space (the code leaves it out)
+std::atomic<int> listenFd{-1};
+int listenPort = 0;
+bool codeShown = false;
+bool screenHidden = false;          // shown in a space: the window keeps the screen to it ("In use")
+std::string codeText, codeError;
+QrCode code;
+std::atomic<bool> spaceJoined{false};
+std::mutex spaceInLock;
+std::vector<std::pair<uint8_t, std::vector<uint8_t>>> spaceIn; // what the space sent, for the main loop
+
+bool readAll(int fd, uint8_t *p, size_t n);
+
+/** This computer's address on the local network (the first IPv4 of an interface that is up, en* first). */
+std::string localAddress() {
+    ifaddrs *all = nullptr;
+    if (getifaddrs(&all) != 0) return "";
+    std::string best;
+    for (ifaddrs *i = all; i; i = i->ifa_next) {
+        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET) continue;
+        if (!(i->ifa_flags & IFF_UP) || (i->ifa_flags & IFF_LOOPBACK)) continue;
+        char text[INET_ADDRSTRLEN];
+        if (!inet_ntop(AF_INET, &reinterpret_cast<sockaddr_in *>(i->ifa_addr)->sin_addr, text, sizeof text)) continue;
+        const bool wired = strncmp(i->ifa_name, "en", 2) == 0;
+        if (best.empty() || wired) best = text;
+        if (wired) break;
+    }
+    freeifaddrs(all);
+    return best;
+}
+
+/** Reads what a space that read our code sends, until it goes: handed to the main loop. */
+void spaceReader(int fd) {
+    for (;;) {
+        uint8_t head[5];
+        if (!readAll(fd, head, 5)) break;
+        const uint32_t n = uint32_t(head[1]) << 24 | uint32_t(head[2]) << 16 | uint32_t(head[3]) << 8 | head[4];
+        if (n > (64u << 20)) break;
+        std::vector<uint8_t> payload(n);
+        if (n && !readAll(fd, payload.data(), n)) break;
+        {
+            std::lock_guard<std::mutex> lock(spaceInLock);
+            spaceIn.emplace_back(head[0], std::move(payload));
+        }
+        glfwPostEmptyEvent();
+    }
+    int mine = fd;
+    if (spaceFd.compare_exchange_strong(mine, -1)) ::close(fd);
+    spaceLeft = true;
+    glfwPostEmptyEvent();
+}
+
+void stopListening() {
+    const int fd = listenFd.exchange(-1);
+    if (fd >= 0) { ::shutdown(fd, SHUT_RDWR); ::close(fd); }
+}
+
+/** Waits for a space on [SHARE_PORT] (or the next free one); false if none can be had. */
+bool startListening() {
+    if (listenFd >= 0) return true;
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    int port = 0;
+    for (int p = SHARE_PORT; p < SHARE_PORT + 10 && !port; p++) {
+        a.sin_port = htons(uint16_t(p));
+        if (::bind(fd, reinterpret_cast<sockaddr *>(&a), sizeof a) == 0) port = p;
+    }
+    if (!port || ::listen(fd, 2) != 0) {
+        ::close(fd);
+        return false;
+    }
+    listenPort = port;
+    listenFd = fd;
+    std::thread([fd] {
+        for (;;) {
+            const int c = ::accept(fd, nullptr, nullptr);
+            if (c < 0) {
+                if (errno == EINTR) continue;
+                break; // closed: no longer waiting
+            }
+            if (spaceFd >= 0) { ::close(c); continue; } // one space at a time
+            int nodelay = 1;
+            setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof nodelay);
+#ifdef SO_NOSIGPIPE
+            setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &nodelay, sizeof nodelay);
+#endif
+            // A space greets first (WELCOME, its pixel scale), within a moment: anything else
+            // that finds the port is let go, and the code stays up.
+            timeval wait{3, 0};
+            setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait);
+            uint8_t head[5], scale[4];
+            if (!readAll(c, head, 5) || head[0] != S_WELCOME || head[1] || head[2] || head[3] || head[4] != 4 || !readAll(c, scale, 4)) {
+                ::close(c);
+                continue;
+            }
+            wait = {0, 0};
+            setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait);
+            spaceFd = c;
+            std::thread(spaceReader, c).detach();
+            spaceJoined = true;
+            glfwPostEmptyEvent();
+        }
+    }).detach();
+    return true;
+}
+
+/** The terminal no longer shown in the space that read our code. */
+void leaveSpace() {
+    const int fd = spaceFd.exchange(-1);
+    if (fd >= 0) { ::shutdown(fd, SHUT_RDWR); ::close(fd); }
+    dirty = true;
+}
+
+void hideCode() {
+    if (!codeShown) return;
+    codeShown = false;
+    stopListening();
+    dirty = true;
+}
+
+void showCode() {
+    codeError.clear();
+    if (!startListening()) codeError = "No port to wait for the glasses on";
+    else if (localAddress().empty()) codeError = "This computer is on no network";
+    codeShown = true;
+    dirty = true;
+}
+
+/** Millimeters a framebuffer pixel of the window, from the monitor it is on (0 if it does not say). */
+float mmPerPixel() {
+    if (!window) return 0;
+    int wx, wy, ww, wh, count = 0;
+    glfwGetWindowPos(window, &wx, &wy);
+    glfwGetWindowSize(window, &ww, &wh);
+    GLFWmonitor **monitors = glfwGetMonitors(&count);
+    GLFWmonitor *on = glfwGetPrimaryMonitor();
+    for (int i = 0; i < count; i++) {
+        int mx, my;
+        glfwGetMonitorPos(monitors[i], &mx, &my);
+        const GLFWvidmode *mode = glfwGetVideoMode(monitors[i]);
+        if (!mode) continue;
+        const int cx = wx + ww / 2, cy = wy + wh / 2;
+        if (cx >= mx && cx < mx + mode->width && cy >= my && cy < my + mode->height) on = monitors[i];
+    }
+    if (!on) return 0;
+    int mmW = 0, mmH = 0;
+    glfwGetMonitorPhysicalSize(on, &mmW, &mmH);
+    const GLFWvidmode *mode = glfwGetVideoMode(on);
+    if (!mode || mmW <= 0 || mode->width <= 0) return 0;
+    return float(mmW) / float(mode->width) / pixelScale; // the mode's width is in screen points
+}
+
+/** What the window draws over the screen now, for a frame of [fw] × [fh] pixels. */
+Overlay overlayNow(int fw, int fh) {
+    Overlay o;
+    o.lit = spaceFd >= 0;
+    o.hideButton = o.lit;
+    o.hidden = o.lit && screenHidden;
+    if (!codeShown) return o;
+    if (!codeError.empty()) {
+        static const QrCode none;
+        o.caption = codeError;
+        (void)none;
+        return o;
+    }
+    // As large as fits in the middle of the window, at most 60 mm: glasses read it from a seat away.
+    const float mm = mmPerPixel();
+    const int modules = 21 + 2 * Overlay::QUIET;
+    float m = std::floor(std::min(float(fw) * 0.8f, float(fh) * 0.78f - 3 * look.cellH) / float(modules));
+    if (mm > 0) m = std::min(m, std::floor(60.0f / mm / 21.0f));
+    m = std::max(m, 3.0f);
+    // The address, the port if not the usual one, and the code's side (its modules, no quiet
+    // zone) in millimeters: the glasses place it from how large it shows.
+    std::string text = "RCP:" + localAddress();
+    if (listenPort != SHARE_PORT) text += ":" + std::to_string(listenPort);
+    if (mm > 0) text += "/" + std::to_string(int(std::lround(m * 21 * mm)));
+    if (text != codeText) {
+        codeText = text;
+        code = makeQr(text);
+    }
+    if (code.size > 21 && mm > 0) { // a longer text: more modules, the size said for them
+        const size_t slash = text.rfind('/');
+        text = text.substr(0, slash) + "/" + std::to_string(int(std::lround(m * float(code.size) * mm)));
+        if (text != codeText) {
+            codeText = text;
+            code = makeQr(text);
+        }
+    }
+    o.code = &code;
+    o.module = m;
+    o.caption = "Look at this code with the glasses";
+    o.caption2 = codeText.substr(4, codeText.rfind('/') == std::string::npos ? std::string::npos : codeText.rfind('/') - 4);
+    return o;
+}
+
+/** Whether the window's point (x, y) is on the share button (or, [hide], on the hide button). */
+bool onShareButton(double x, double y, bool hide = false) {
+    int fw, fh;
+    glfwGetFramebufferSize(window, &fw, &fh);
+    float l, t, r, b;
+    if (hide) hideButton(look, fw, l, t, r, b);
+    else shareButton(look, fw, l, t, r, b);
+    const float px = float(x) * pixelScale, py = float(y) * pixelScale;
+    return px >= l && px <= r && py >= t && py <= b;
 }
 
 // ── Frames ───────────────────────────────────────────────────────────────────────────────
@@ -226,7 +459,9 @@ void buildAndPlay() {
     int fw, fh;
     surfaceSize(fw, fh);
     const auto t0 = std::chrono::steady_clock::now();
-    auto bytes = buildFrame(*term, look, frameState, fw, fh);
+    Overlay overlay;
+    if (window) overlay = overlayNow(fw, fh);
+    auto bytes = buildFrame(*term, look, frameState, fw, fh, window ? &overlay : nullptr);
     const auto t1 = std::chrono::steady_clock::now();
     frameBytes = bytes.size();
     if (!recordDir.empty()) {
@@ -242,6 +477,15 @@ void buildAndPlay() {
         b.insert(b.end(), bytes.begin(), bytes.end());
         spaceSend(S_DOC, b);
     } else {
+        if (spaceFd >= 0) { // and to the space that read our code: the screen alone
+            const auto plain = buildFrame(*term, look, frameState, fw, fh);
+            std::vector<uint8_t> b;
+            b.reserve(plain.size() + 8);
+            putI32(b, fw);
+            putI32(b, fh);
+            b.insert(b.end(), plain.begin(), plain.end());
+            spaceSend(S_DOC, b);
+        }
         play(std::move(bytes));
     }
     const auto t2 = std::chrono::steady_clock::now();
@@ -400,6 +644,7 @@ void scrollBack(int lines) {
 void onKey(GLFWwindow *, int key, int, int action, int mods) {
     if (key == GLFW_KEY_LEFT_CONTROL || key == GLFW_KEY_RIGHT_CONTROL) ctrlHeld = action != GLFW_RELEASE;
     if (action == GLFW_RELEASE) return;
+    if (codeShown && key == GLFW_KEY_ESCAPE) { hideCode(); return; } // the code put away
     if (mods & GLFW_MOD_SUPER) {
         switch (key) {
         case GLFW_KEY_Q: case GLFW_KEY_W: if (window) glfwSetWindowShouldClose(window, GLFW_TRUE); break;
@@ -589,6 +834,39 @@ void onMouseButton(GLFWwindow *, int button, int action, int mods) {
         return;
     }
     if (term->mouseMode()) reportMouse(xb, action == GLFW_PRESS, mods, false);
+}
+
+/** The window's own clicks: the share button and the code first, then the terminal's. */
+void onWindowButton(GLFWwindow *w, int button, int action, int mods) {
+    static bool swallowed = false;
+    if (button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_PRESS) {
+        if (codeShown) { // a click anywhere puts the code away
+            hideCode();
+            swallowed = true;
+            return;
+        }
+        if (onShareButton(mouseX, mouseY)) { // the code, or (shown in a space) back from it
+            if (spaceFd >= 0) leaveSpace();
+            else showCode();
+            swallowed = true;
+            return;
+        }
+        if (spaceFd >= 0 && onShareButton(mouseX, mouseY, true)) { // the screen kept to the space, or not
+            screenHidden = !screenHidden;
+            dirty = true;
+            swallowed = true;
+            return;
+        }
+        if (spaceFd >= 0 && screenHidden) { // nothing to select or click in a screen not shown
+            swallowed = true;
+            return;
+        }
+    }
+    if (swallowed && button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_RELEASE) {
+        swallowed = false;
+        return;
+    }
+    onMouseButton(w, button, action, mods);
 }
 
 void onCursor(GLFWwindow *, double x, double y) {
@@ -904,6 +1182,7 @@ int main(int argc, char **argv) {
     std::vector<Action> actions;
     std::vector<std::string> program;
     std::string spaceAddress;
+    bool share = false;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
         auto next = [&] { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
@@ -917,6 +1196,8 @@ int main(int argc, char **argv) {
         else if (a == "--after") snapshotAfter = std::stod(next());
         else if (a == "--bench") benchRuns = std::stoi(next());
         else if (a == "--space") spaceAddress = next();
+        else if (a == "--share") share = true;
+        else if (a == "--in-use") screenHidden = true;
         else if (a == "--type") {
             const std::string v = next();
             const size_t at = v.rfind('@');
@@ -997,7 +1278,8 @@ int main(int argc, char **argv) {
 
     glfwSetKeyCallback(window, onKey);
     glfwSetCharCallback(window, onChar);
-    glfwSetMouseButtonCallback(window, onMouseButton);
+    glfwSetMouseButtonCallback(window, onWindowButton);
+    if (share) showCode();
     glfwSetCursorPosCallback(window, onCursor);
     glfwSetScrollCallback(window, onScroll);
     glfwSetWindowFocusCallback(window, onFocus);
@@ -1025,6 +1307,35 @@ int main(int argc, char **argv) {
             blinkAt = now() + 0.6;
         }
         if (ended && input.empty()) break;
+        // A space read our code and connected: it is told who we are, and gets the screen from
+        // now on; what it sends is input as the window's (its size and scale are not ours to follow).
+        if (spaceJoined.exchange(false)) {
+            std::vector<uint8_t> hello;
+            putStr(hello, "rcterm");
+            putI32(hello, 1);
+            spaceSend(S_HELLO, hello);
+            std::vector<uint8_t> title;
+            putStr(title, lastTitle);
+            spaceSend(S_TITLE, title);
+            std::cerr << "rcterm: shown in a space too\n";
+            hideCode();
+            dirty = true;
+        }
+        {
+            std::vector<std::pair<uint8_t, std::vector<uint8_t>>> in;
+            {
+                std::lock_guard<std::mutex> lock(spaceInLock);
+                in.swap(spaceIn);
+            }
+            for (auto &[type, payload] : in) {
+                if (type == S_WELCOME || type == S_RESIZE || type == S_FOCUS) continue;
+                spaceInput(type, payload);
+            }
+        }
+        if (spaceLeft.exchange(false)) {
+            std::cerr << "rcterm: the space went\n";
+            dirty = true;
+        }
         static bool wasAlt = false;
         if (terminal.altScreen() != wasAlt) {
             wasAlt = terminal.altScreen();

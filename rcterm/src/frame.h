@@ -1,6 +1,7 @@
 // One frame: the terminal's screen as a RemoteCompose document, drawn by the engine as is.
 #pragma once
 
+#include "qr.h"
 #include "terminal.h"
 
 #include <cstdint>
@@ -34,8 +35,35 @@ struct FrameState {
     TextPos selFrom, selTo;
 };
 
+/**
+ * What the window draws over the screen (its own frames only, not those sent to a space): the
+ * share button at the top right (lit while the terminal shows in a space too), and the
+ * connection code in the middle, on a white card over the dimmed screen, its captions under it.
+ */
+struct Overlay {
+    bool button = true;
+    bool lit = false;
+    /**
+     * Shown in a space: a second button, left of the share button, keeps the screen to the
+     * space ([hidden]: the window says "In use" and shows nothing of it; keys typed in it
+     * still go to the terminal).
+     */
+    bool hideButton = false;
+    bool hidden = false;
+    const QrCode *code = nullptr;
+    float module = 0; // a module's side, pixels
+    /** Modules of white around the code (half the standard's: the card is on a dark screen, clear of anything else). */
+    static constexpr int QUIET = 2;
+    std::string caption, caption2;
+};
+
+/** The share button's square, in pixels: left, top, right, bottom. */
+void shareButton(const Look &look, int width, float &l, float &t, float &r, float &b);
+/** The hide button's, left of it. */
+void hideButton(const Look &look, int width, float &l, float &t, float &r, float &b);
+
 /** The document for the screen as it is now, sized width × height pixels. */
 std::vector<uint8_t> buildFrame(const Terminal &term, const Look &look, const FrameState &state,
-                                int width, int height);
+                                int width, int height, const Overlay *overlay = nullptr);
 
 } // namespace rcterm

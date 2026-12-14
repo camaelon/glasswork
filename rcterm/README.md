@@ -24,6 +24,15 @@ build/rcterm --record frames/      # also keep every frame as frames/NNNNNN.rc
 Options: `--font-size PT` (13), `--size COLSxROWS` (100x30), `--record DIR`, `--cpu`.
 `--space HOST:PORT` opens no window: the screens go to an rcspace (`../rcspace`) as a panel
 there, and its keys and mouse come back.
+The button at the top right of the window shows a connection code (`--share`: at once): a QR
+code saying `RCP:HOST[:PORT]/MM`, this computer's address, the port it waits on if not 47910,
+and the code's side on the screen in millimeters. Glasses running rcspace read it, connect
+here, and show the terminal as a panel, while the window goes on: both show the same screen
+and both type into it. The button again (lit meanwhile) takes it back; Esc or a click puts
+the code away. While it shows in a space, a second button beside it keeps the screen to the
+space (`--in-use`: from the start): the window says "In use" and shows nothing of it, and what
+is typed in the window still goes to the terminal.
+
 For testing: `--snapshot FILE --after S` writes the window as a PNG and quits;
 `--type 'TEXT@S'` types TEXT S seconds in (`\n \r \t \e \xNN`); `--drag X1,Y1,X2,Y2@S`,
 `--click X,Y,N@S`, `--resize COLSxROWS@S` and `--print-selection@S` script the mouse, the
