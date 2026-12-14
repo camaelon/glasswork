@@ -1009,6 +1009,15 @@ void openLink(const std::string &written) {
                 return;
             }
         }
+        if (!(local.size() > 3 && local.compare(local.size() - 3, 3, ".rc") == 0)) {
+            Pages check;
+            if (!check.open(local)) {
+                notice(name + " " + check.error(), 8);
+                std::cerr << "glasswork: " << local << " " << check.error() << "\n";
+                busy = false;
+                return;
+            }
+        }
         std::vector<std::string> argv = {selfPath(), "--view", local, "--title", name};
         bool ok = false;
         if (inSpace) {
@@ -1733,9 +1742,22 @@ int main(int argc, char **argv) {
             x.at = std::stod(a.substr(18));
             actions.push_back(x);
         } else {
-            std::cerr << "usage: glasswork [--font-size PT] [--size COLSxROWS] [--record DIR] [--cpu]\n"
-                         "              [--snapshot FILE [--after S]] [--type TEXT@S] [-- program args…]\n";
-            return 2;
+            const bool help = a == "--help" || a == "-h";
+            (help ? std::cout : std::cerr)
+                << "usage: glasswork [options] [-- program args…]\n"
+                   "  --ssh HOST          a session on another machine (ssh HOST); a path clicked in its\n"
+                   "                      text is fetched from there and shown\n"
+                   "  --share             show the connection code at once, for glasses running rcspace\n"
+                   "  --in-use            shown on glasses, the window says \"In use\" and keeps the screen to them\n"
+                   "  --space HOST:PORT   no window: show the terminal in an rcspace\n"
+                   "  --view FILE         no terminal: show a file (PDF, image, .rc); --title NAME\n"
+                   "  --font-size PT      the text's size (13)\n"
+                   "  --size COLSxROWS    the terminal's size (100x30)\n"
+                   "  --cpu               draw without the GPU\n"
+                   "  --record DIR        keep every frame as DIR/NNNNNN.rc\n"
+                   "  --snapshot FILE [--after S], --type TEXT@S, --click X,Y,N@S, --bench N: for testing\n";
+            if (!help) std::cerr << "glasswork: unknown option " << a << "\n";
+            return help ? 0 : 2;
         }
     }
     if (!recordDir.empty()) std::system(("mkdir -p '" + recordDir + "'").c_str());

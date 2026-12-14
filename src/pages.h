@@ -1,4 +1,6 @@
-// A file's pages as pictures: a PDF's pages, or an image as its one page.
+// A file's pages as pictures: a PDF's pages, or an image as its one page. On macOS the system
+// draws them; elsewhere (or with GLASSWORK_POPPLER set) poppler's tools do (pdfinfo, pdftoppm),
+// and a PNG or JPEG is shown as the file it is.
 #pragma once
 
 #include <cstdint>
@@ -27,6 +29,13 @@ public:
 private:
     void *pdf_ = nullptr;   // CGPDFDocumentRef
     void *image_ = nullptr; // CGImageSourceRef
+    // With poppler's tools: the file, and an image's bytes and size.
+    bool tools_ = false;
+    std::string path_;
+    PageImage whole_;
+    bool openWithTools(const std::string &path, const std::string &ext);
+    double toolsAspect(int page) const;
+    PageImage toolsRender(int page, int longSide) const;
     int count_ = 0;
     std::string error_;
 };
