@@ -36,7 +36,15 @@ is typed in the window still goes to the terminal.
 A path in the terminal's text that can be shown (a PDF, an image, a `.rc` document) is
 underlined under the pointer, and a click on it (a tap, in a space) opens the file in a viewer:
 a window of its own, or a panel beside the terminal when it shows in a space. Arrows, the
-wheel or a click turn a PDF's pages. Tabs: Cmd-T opens another (the same program: the shell, or the `--ssh` session, over the
+wheel or a click turn a PDF's pages. Pictures and files for the program: Cmd-V with a picture on the clipboard and no text (a
+screenshot; Cmd-Shift-V: the picture or the files even when there is text), or files dropped
+on the window, paste their paths where the program is. In an `--ssh` session they are copied
+first to `~/.cache/glasswork/pastes` on the other machine, over the session's connection, and
+the paths are those; a pasted picture is kept as a PNG in the same folder of this machine.
+Nothing is removed afterwards: what a program was shown may be part of a conversation that is
+kept. (On Linux the clipboard's picture is read with `wl-paste` or `xclip`.)
+
+Tabs: Cmd-T opens another (the same program: the shell, or the `--ssh` session, over the
 connection the first one made), Cmd-W closes the one shown (the window, with the last),
 Cmd-1…9, Cmd-Shift-[ and ], Ctrl-Tab go from one to another. From the second tab on a bar at
 the top names them (`--tabs`: from the start): a click shows a tab, × closes it, + opens one;

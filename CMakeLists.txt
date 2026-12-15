@@ -39,12 +39,14 @@ add_library(glasswork-core STATIC
     src/graphics.cpp
     src/pages.cpp
     src/pty.cpp
+    src/clipboard.cpp
 )
 target_include_directories(glasswork-core PUBLIC src)
 find_package(ZLIB REQUIRED) # pictures sent deflated, and kept as PNG
 target_link_libraries(glasswork-core PUBLIC ZLIB::ZLIB)
 if(APPLE)
-    target_link_libraries(glasswork-core PUBLIC "-framework CoreGraphics" "-framework ImageIO" "-framework CoreFoundation")
+    target_link_libraries(glasswork-core PUBLIC "-framework CoreGraphics" "-framework ImageIO" "-framework CoreFoundation"
+                          "-framework ApplicationServices")
 else()
     target_link_libraries(glasswork-core PUBLIC util)
 endif()

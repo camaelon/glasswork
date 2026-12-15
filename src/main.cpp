@@ -32,6 +32,7 @@
 #include "frame.h"
 #include "links.h"
 #include "pages.h"
+#include "clipboard.h"
 #include "pty.h"
 #include "terminal.h"
 
@@ -790,6 +791,7 @@ void scrollBack(int lines) {
     }
 }
 
+bool pasteThing();
 void newTab();
 void selectTab(int index);
 void closeTab(int index);
@@ -815,9 +817,13 @@ void onKey(GLFWwindow *, int key, int, int action, int mods) {
         case GLFW_KEY_6: case GLFW_KEY_7: case GLFW_KEY_8: case GLFW_KEY_9:
             if (key - GLFW_KEY_1 < int(tabs.size())) selectTab(key - GLFW_KEY_1);
             break;
-        case GLFW_KEY_V:
+        case GLFW_KEY_V: // the text; a picture or files when there is no text (with Shift: those first)
             if (window) {
-                if (const char *text = glfwGetClipboardString(window)) paste(text);
+                const char *text = (mods & GLFW_MOD_SHIFT) ? nullptr : glfwGetClipboardString(window);
+                if (text && *text) paste(text);
+                else if (!pasteThing()) {
+                    if ((text = glfwGetClipboardString(window))) paste(text);
+                }
             }
             break;
         case GLFW_KEY_C: copySelection(); break;
@@ -978,6 +984,127 @@ void selectAll() {
 }
 
 
+// ── Files and pictures brought to the program ────────────────────────────────────────────
+
+int runCommand(const std::vector<std::string> &argv, std::string *output);
+void notice(const std::string &text, double seconds);
+std::string sshHost;     // --ssh: the machine the session is on
+std::string sshControl;  // its shared connection's socket: copies go through it, with no login of their own
+
+std::mutex broughtLock;
+std::vector<std::pair<int, std::string>> brought; // a tab's key, and the paths to paste into it
+
+/**
+ * Files of this machine (and a picture, kept as a file first) made the program's to read, and
+ * their paths pasted where the program is: in an --ssh session they are copied to the other
+ * machine (~/.cache/glasswork/pastes there, over the session's connection) and the paths are
+ * those; else the paths are the files' own. Nothing is removed afterwards: what a program was
+ * shown may be part of a conversation that is kept.
+ */
+void bringFiles(std::vector<std::string> files, std::vector<uint8_t> png) {
+    if (tabs.empty() || !term) return;
+    const int key = tabs[size_t(tabNow)]->key;
+    const std::string host = sshHost, control = sshControl;
+    std::thread([=]() mutable {
+        auto fail = [](const std::string &why) {
+            std::cerr << "glasswork: " << why << "\n";
+            notice(why, 6);
+        };
+        char stamp[32];
+        const time_t t = time(nullptr);
+        strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", localtime(&t));
+        static std::atomic<int> count{0};
+        std::vector<std::pair<std::string, std::string>> items; // the file here, and its name over there
+        if (!png.empty()) { // the picture: a file here first, kept
+            const char *home = getenv("HOME");
+            std::string dir = std::string(home ? home : "/tmp");
+            for (const char *part : {"/.cache", "/glasswork", "/pastes"}) {
+                dir += part;
+                mkdir(dir.c_str(), 0700);
+            }
+            const int n = ++count;
+            const std::string name = std::string("paste-") + stamp + (n > 1 ? "-" + std::to_string(n) : "") + ".png";
+            const std::string path = dir + "/" + name;
+            std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char *>(png.data()), long(png.size()));
+            items.push_back({path, name});
+        }
+        for (const std::string &f : files) {
+            std::string name = f.substr(f.rfind('/') == std::string::npos ? 0 : f.rfind('/') + 1);
+            for (char &c : name) if (!isalnum(static_cast<unsigned char>(c)) && c != '.' && c != '-' && c != '_') c = '_';
+            items.push_back({f, std::string(stamp + 9) + "-" + name}); // (the time first: an earlier one of that name stays)
+        }
+        std::string text;
+        if (!host.empty()) {
+            notice("Uploading " + items[0].second + (items.size() > 1 ? " and " + std::to_string(items.size() - 1) + " more" : "") + " ...", 0);
+            std::string dir;
+            const int made = runCommand({"ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ControlPath=" + control, host,
+                                         "mkdir -p ~/.cache/glasswork/pastes && cd ~/.cache/glasswork/pastes && pwd"}, &dir);
+            while (!dir.empty() && (dir.back() == '\n' || dir.back() == '\r')) dir.pop_back();
+            dir = dir.substr(dir.rfind('\n') == std::string::npos ? 0 : dir.rfind('\n') + 1);
+            if (made != 0 || dir.empty() || dir[0] != '/') {
+                fail("Not uploaded: no folder for it on " + host);
+                return;
+            }
+            for (const auto &[local, name] : items) {
+                std::string out;
+                std::cerr << "glasswork: uploading " << local << " to " << host << ":" << dir << "/" << name << " (scp)\n";
+                if (runCommand({"scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ControlPath=" + control,
+                                local, host + ":" + dir + "/" + name}, &out) != 0) {
+                    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+                    std::string why = out.substr(out.rfind('\n') == std::string::npos ? 0 : out.rfind('\n') + 1);
+                    if (why.rfind("scp: ", 0) == 0) why = why.substr(5);
+                    fail("Not uploaded: " + (why.empty() ? name : why));
+                    return;
+                }
+                text += dir + "/" + name + " ";
+            }
+            notice("", 0);
+        } else {
+            for (const auto &[local, name] : items) {
+                for (char c : local) { // as a shell reads it: what is no plain character, escaped
+                    if (!isalnum(static_cast<unsigned char>(c)) && !strchr("/._-+,:@%=~", c) && !(static_cast<unsigned char>(c) & 0x80)) text += '\\';
+                    text += c;
+                }
+                text += ' ';
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(broughtLock);
+            brought.push_back({key, text});
+        }
+        if (window) glfwPostEmptyEvent();
+    }).detach();
+}
+
+/** The clipboard's picture or files, brought to the program; false if it holds neither. */
+bool pasteThing() {
+    ClipboardThing thing;
+    if (!clipboardThing(thing)) return false;
+    bringFiles(thing.files, thing.png);
+    return true;
+}
+
+/** What was brought is pasted into its tab (by the window's loop: the copy was made elsewhere). */
+void pasteBrought() {
+    std::vector<std::pair<int, std::string>> ready;
+    {
+        std::lock_guard<std::mutex> lock(broughtLock);
+        ready.swap(brought);
+    }
+    for (const auto &[key, text] : ready) {
+        for (auto &t : tabs) {
+            if (t->key != key) continue;
+            t->pty.write(t->terminal->bracketedPaste() ? "\x1b[200~" + text + "\x1b[201~" : text);
+        }
+    }
+}
+
+void onDrop(GLFWwindow *, int count, const char **paths) {
+    std::vector<std::string> files;
+    for (int i = 0; i < count; i++) files.push_back(paths[i]);
+    if (!files.empty()) bringFiles(files, {});
+}
+
 // ── Tabs made, shown, closed ─────────────────────────────────────────────────────────────
 
 /** The bar's names and height brought up to date; the grid is cut again if the bar came or went. */
@@ -1089,8 +1216,6 @@ void closeTab(int index) {
 // glasswork (--view), in a window of its own or, when the terminal shows in a space, as a
 // panel beside it.
 
-std::string sshHost;     // --ssh: the machine the session is on
-std::string sshControl;  // its shared connection's socket: copies go through it, with no login of their own
 std::string spaceGiven;  // --space: where the space is, for the viewers too
 std::mutex noticeLock;
 std::string noticeText;
@@ -2117,6 +2242,7 @@ int main(int argc, char **argv) {
     // clicks), --resize COLSxROWS@S, --print-selection@S (to stderr).
     struct Action { char kind; float a = 0, b = 0, c = 0, d = 0; double at; bool done = false; };
     std::vector<Action> actions;
+    std::vector<std::string> actionFiles;
     std::vector<std::string> program;
     std::string spaceAddress;
     bool share = false;
@@ -2156,6 +2282,16 @@ int main(int argc, char **argv) {
         } else if (a == "--resize") {
             Action x{'r'};
             if (sscanf(next().c_str(), "%fx%f@%lf", &x.a, &x.b, &x.at) == 3) actions.push_back(x);
+        } else if (a == "--drop" || a == "--paste-png") { // for testing: FILE@S, as if dropped, or as the clipboard's picture
+            const std::string v = next();
+            const size_t at = v.rfind('@');
+            if (at != std::string::npos) {
+                Action x{a == "--drop" ? 'D' : 'P'};
+                x.at = std::stod(v.substr(at + 1));
+                x.a = float(actionFiles.size());
+                actionFiles.push_back(v.substr(0, at));
+                actions.push_back(x);
+            }
         } else if (a == "--tabs") {
             tabsAlways = true;
         } else if (a.rfind("--tab-new@", 0) == 0 || a.rfind("--tab-next@", 0) == 0 || a.rfind("--tab-close@", 0) == 0) {
@@ -2247,6 +2383,7 @@ int main(int argc, char **argv) {
     glfwSetWindowFocusCallback(window, onFocus);
     glfwSetFramebufferSizeCallback(window, onFramebufferSize);
     glfwSetWindowContentScaleCallback(window, onContentScale);
+    glfwSetDropCallback(window, onDrop);
 
     static const bool debug = getenv("GLASSWORK_DEBUG") != nullptr;
     const double start = now();
@@ -2280,6 +2417,7 @@ int main(int argc, char **argv) {
             else i++;
         }
         if (tabs.empty()) break;
+        pasteBrought();
         // A space read our code and connected: it is told who we are, and gets the screen from
         // now on; what it sends is input as the window's (its size and scale are not ours to follow).
         if (spaceJoined.exchange(false)) {
@@ -2339,6 +2477,11 @@ int main(int argc, char **argv) {
             } else if (k.kind == 'r') {
                 glfwSetWindowSize(window, int(std::ceil((k.a * look.cellW + 2 * look.pad) / pixelScale)),
                                   int(std::ceil((k.b * look.cellH + 2 * look.pad) / pixelScale)));
+            } else if (k.kind == 'D') {
+                bringFiles({actionFiles[size_t(k.a)]}, {});
+            } else if (k.kind == 'P') {
+                std::ifstream in(actionFiles[size_t(k.a)], std::ios::binary);
+                bringFiles({}, std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
             } else if (k.kind == 'T') {
                 newTab();
             } else if (k.kind == 'N') {
