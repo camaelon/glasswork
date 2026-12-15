@@ -140,6 +140,7 @@ void measure() {
     look.cellH = std::ceil((m.fDescent - m.fAscent) * 1.12f);
     look.baseline = std::round((look.cellH - (m.fDescent - m.fAscent)) / 2 - m.fAscent);
     look.pad = std::round(8 * pixelScale);
+    if (term) term->setCellSize(look.cellW, look.cellH);
 }
 
 void gridFor(int widthPx, int heightPx, int &cols, int &rows) {
@@ -1397,6 +1398,7 @@ int runSpace(const std::string &address, int cols, int rows, const std::vector<s
 
     Terminal terminal(cols, rows);
     term = &terminal;
+    terminal.setCellSize(look.cellW, look.cellH);
     terminal.reply = [](const std::string &s) { pty.write(s); };
     terminal.titleChanged = [](const std::string &t) { setTitle(t); };
     terminal.bell = [] { spaceSend(S_BELL, {}); };
@@ -1840,6 +1842,7 @@ int main(int argc, char **argv) {
 
     Terminal terminal(cols, rows);
     term = &terminal;
+    terminal.setCellSize(look.cellW, look.cellH);
     terminal.reply = [](const std::string &s) { pty.write(s); };
     terminal.titleChanged = [](const std::string &t) { setTitle(t); };
 

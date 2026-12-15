@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <algorithm>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -51,6 +53,29 @@ struct TextPos {
 };
 
 enum class CursorShape { Block, Underline, Bar };
+
+/** A picture a program sent (the kitty graphics protocol), kept as a PNG. */
+struct TermImage {
+    uint32_t id = 0, number = 0;
+    int width = 0, height = 0;
+    std::vector<uint8_t> png;
+    uint64_t serial = 0; // counts up: the newer the larger
+};
+
+/** A picture shown: part of it (sx, sy, sw, sh) from a cell on, scrolling with the text. */
+struct Placement {
+    uint32_t image = 0, id = 0;
+    bool alt = false;      // on the alternate screen
+    int64_t line = 0;      // its top row, as lines are numbered (TextPos)
+    int col = 0;
+    int cols = 1, rows = 1; // the cells it covers
+    int sx = 0, sy = 0, sw = 0, sh = 0;
+    int offX = 0, offY = 0; // pixels into its first cell
+    int askedCols = 0, askedRows = 0; // the cells it was asked to fill (0: its own size, or in proportion)
+    int z = 0;              // below 0: under the text
+    /** Its size on the screen, pixels, for cells of this size. */
+    void size(float cellW, float cellH, float &w, float &h) const;
+};
 
 class Terminal {
 public:
@@ -107,6 +132,14 @@ public:
     /** Bumped on every change, so a frame is built only when something changed. */
     uint64_t generation() const { return generation_; }
 
+    /** A cell's size in pixels: pictures are placed and sized by it, and programs ask for it. */
+    void setCellSize(float w, float h) { cellW_ = std::max(1.0f, w); cellH_ = std::max(1.0f, h); }
+    const std::vector<Placement> &placements() const { return placements_; }
+    const TermImage *image(uint32_t id) const {
+        const auto it = images_.find(id);
+        return it == images_.end() ? nullptr : &it->second;
+    }
+
 private:
     struct Saved {
         int x = 0, y = 0;
@@ -117,7 +150,22 @@ private:
     };
 
     // Parser
-    enum class State { Ground, Escape, EscapeIntermediate, Csi, Osc, OscEscape, Ignore, IgnoreEscape };
+    enum class State { Ground, Escape, EscapeIntermediate, Csi, Osc, OscEscape, Ignore, IgnoreEscape, Apc, ApcEscape };
+    // Pictures (graphics.cpp).
+    struct GraphicsKeys;
+    void graphics(const std::string &command);
+    void graphicsDelete(const GraphicsKeys &k);
+    void graphicsReply(const GraphicsKeys &k, const std::string &message, uint32_t id);
+    void graphicsScrolled(int top, int bottom, int by);
+    void graphicsCleared(bool history);
+    std::map<uint32_t, TermImage> images_;
+    std::vector<Placement> placements_;
+    float cellW_ = 8, cellH_ = 16;
+    std::string apc_;
+    bool gfxChunked_ = false;
+    std::string gfxKeys_, gfxData_;
+    uint32_t gfxNextId_ = 0x40000000; // ids of ours, clear of those programs pick
+    uint64_t gfxSerial_ = 0;
     void byte(uint8_t c);
     void codepoint(char32_t c);
     void control(uint8_t c);

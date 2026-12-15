@@ -43,6 +43,14 @@ print the path (absolute, or from the home; in a local session, also from where 
 in front is). While a program has the mouse, Cmd-click opens a path. `--view FILE` is the
 viewer alone.
 
+Programs can show pictures in the terminal with the kitty graphics protocol (`kitten icat`,
+`chafa -f kitty`, `yazi`, matplotlib's kitty backends…): PNG or RGB(A) pixels, deflated or
+not, sent in the command (in chunks too: what works over ssh) or, from a program of this
+machine, by a file or shared memory; shown at their size or over the cells asked for, a part
+of them too, under or over the text, scrolling with it; deleted by id, number, cell or all.
+Each picture is in the screen's document as a PNG. Not done: animation, placements by Unicode
+placeholders (what tmux needs) or relative to another.
+
 For testing: `--snapshot FILE --after S` writes the window as a PNG and quits;
 `--type 'TEXT@S'` types TEXT S seconds in (`\n \r \t \e \xNN`); `--drag X1,Y1,X2,Y2@S`,
 `--click X,Y,N@S`, `--resize COLSxROWS@S` and `--print-selection@S` script the mouse, the

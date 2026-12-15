@@ -102,6 +102,15 @@ void RcWriter::drawBitmap(int bitmapId, float left, float top, float right, floa
     i32(0); // no description
 }
 
+void RcWriter::drawBitmapPart(int bitmapId, float srcL, float srcT, float srcR, float srcB, float left, float top, float right, float bottom) {
+    op(DRAW_BITMAP_SCALED);
+    i32(bitmapId);
+    for (float v : {srcL, srcT, srcR, srcB, left, top, right, bottom}) f32(v);
+    i32(6);    // fill the rectangle
+    f32(1);    // no scale factor of its own
+    i32(0);    // no description
+}
+
 void RcWriter::textRun(int textId, int start, int end, float x, float y) {
     op(DRAW_TEXT_RUN);
     i32(textId);

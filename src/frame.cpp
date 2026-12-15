@@ -1,5 +1,7 @@
 #include "frame.h"
 
+#include <map>
+
 #include "rcwriter.h"
 
 #include <algorithm>
@@ -327,6 +329,30 @@ std::vector<uint8_t> buildFrame(const Terminal &term, const Look &look, const Fr
 
     const int cols = term.cols(), rows = term.rows();
     const int back = std::min(state.scrolledBack, term.historySize());
+
+    // The pictures on the rows shown: each picture's data once, drawn under the text (z below
+    // 0) or over it.
+    std::map<uint32_t, int> bitmapIds;
+    auto drawPictures = [&](bool under) {
+        const int64_t first = term.lineOfRow(0, back);
+        for (const Placement &p : term.placements()) {
+            if (p.alt != term.altScreen() || (p.z < 0) != under) continue;
+            const int row = int(p.line - first);
+            if (row + p.rows <= 0 || row >= rows) continue;
+            const TermImage *image = term.image(p.image);
+            if (!image || image->png.empty()) continue;
+            auto id = bitmapIds.find(p.image);
+            if (id == bitmapIds.end()) id = bitmapIds.emplace(p.image, w.bitmap(image->png, image->width, image->height)).first;
+            float pw, ph;
+            p.size(look.cellW, look.cellH, pw, ph);
+            const float l = std::round(look.pad + float(p.col) * look.cellW) + float(p.offX);
+            const float t = look.pad + float(row) * look.cellH + float(p.offY);
+            w.color(0xFFFFFFFF);
+            if (p.sx == 0 && p.sy == 0 && p.sw == image->width && p.sh == image->height) w.drawBitmap(id->second, l, t, l + pw, t + ph);
+            else w.drawBitmapPart(id->second, float(p.sx), float(p.sy), float(p.sx + p.sw), float(p.sy + p.sh), l, t, l + pw, t + ph);
+        }
+    };
+    if (!term.placements().empty()) drawPictures(true);
     const bool cursorShown = back == 0 && term.cursorVisible();
     const bool blockCursor = cursorShown && state.focused && state.cursorOn
                              && term.cursorShape() == CursorShape::Block;
@@ -458,6 +484,8 @@ std::vector<uint8_t> buildFrame(const Terminal &term, const Look &look, const Fr
             x = end;
         }
     }
+
+    if (!term.placements().empty()) drawPictures(false);
 
     // The cursor when it is not a filled block: a bar, an underline, or an outline when the
     // window is not focused.

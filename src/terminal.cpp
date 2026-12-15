@@ -71,6 +71,9 @@ Terminal::Terminal(int cols, int rows) : cols_(std::max(cols, 1)), rows_(std::ma
 }
 
 void Terminal::reset() {
+    images_.clear();
+    placements_.clear();
+    gfxChunked_ = false;
     lines_.assign(size_t(rows_), blankLine());
     altLines_.assign(size_t(rows_), blankLine());
     dropped_ += int64_t(history_.size());
@@ -129,6 +132,12 @@ void Terminal::trimHistory() {
     while (history_.size() > historyLimit_) {
         history_.pop_front();
         dropped_++;
+    }
+    // Pictures the history let go of.
+    if (!placements_.empty()) {
+        placements_.erase(std::remove_if(placements_.begin(), placements_.end(), [&](const Placement &p) {
+            return !p.alt && p.line + p.rows <= dropped_;
+        }), placements_.end());
     }
 }
 
@@ -383,6 +392,21 @@ void Terminal::byte(uint8_t c) {
         state_ = State::Escape;
         intermediates_.clear();
         break;
+    case State::Apc: // an application command: a picture's (ESC _ G … ESC \), else nothing of ours
+        if (c == 0x1b) state_ = State::ApcEscape;
+        else if (apc_.size() < (64u << 20)) apc_ += char(c);
+        return;
+    case State::ApcEscape:
+        if (c == '\\') {
+            state_ = State::Ground;
+            if (!apc_.empty() && apc_[0] == 'G') graphics(apc_.substr(1));
+            apc_.clear();
+            apc_.shrink_to_fit();
+            return;
+        }
+        apc_.clear();
+        state_ = State::Escape;
+        break;
     case State::Ignore:
         if (c == 0x1b) state_ = State::IgnoreEscape;
         else if (c == 0x07) state_ = State::Ground;
@@ -442,7 +466,8 @@ void Terminal::byte(uint8_t c) {
                 return;
             }
             if (c == ']') { state_ = State::Osc; osc_.clear(); return; }
-            if (c == 'P' || c == 'X' || c == '^' || c == '_') { state_ = State::Ignore; return; }
+            if (c == '_') { state_ = State::Apc; apc_.clear(); return; }
+            if (c == 'P' || c == 'X' || c == '^') { state_ = State::Ignore; return; }
         }
         state_ = State::Ground;
         escape(c);
@@ -558,6 +583,16 @@ void Terminal::put(char32_t c) {
 void Terminal::scrollUp(int top, int bottom, int n) {
     auto &scr = screen();
     n = std::min(n, bottom - top + 1);
+    // The pictures go with their rows. Rows the history takes keep their numbers (those under
+    // the region, which stay, get later ones); else the region's rows move up by n.
+    if (!placements_.empty()) {
+        if (!alt_ && top == 0) {
+            const int64_t under = lineOfRow(bottom, 0);
+            for (Placement &p : placements_) if (!p.alt && p.line > under) p.line += n;
+        } else {
+            graphicsScrolled(top, bottom, -n);
+        }
+    }
     for (int i = 0; i < n; i++) {
         if (!alt_ && top == 0) {
             history_.push_back(std::move(scr[size_t(top)]));
@@ -571,6 +606,7 @@ void Terminal::scrollUp(int top, int bottom, int n) {
 void Terminal::scrollDown(int top, int bottom, int n) {
     auto &scr = screen();
     n = std::min(n, bottom - top + 1);
+    graphicsScrolled(top, bottom, n);
     for (int i = 0; i < n; i++) {
         scr.erase(scr.begin() + bottom);
         scr.insert(scr.begin() + top, blankLine());
@@ -621,6 +657,7 @@ void Terminal::eraseInLine(int mode) {
 
 void Terminal::eraseInDisplay(int mode) {
     auto &scr = screen();
+    if (mode == 2 || mode == 3) graphicsCleared(mode == 3);
     if (mode == 0) {
         eraseInLine(0);
         for (int y = cy_ + 1; y < rows_; y++) scr[size_t(y)] = blankLine();
@@ -662,6 +699,8 @@ void Terminal::restoreCursor() {
 
 void Terminal::switchScreen(bool alt, bool saveRestore, bool clear) {
     if (alt == alt_) return;
+    // The alternate screen starts and ends with no pictures.
+    placements_.erase(std::remove_if(placements_.begin(), placements_.end(), [](const Placement &p) { return p.alt; }), placements_.end());
     if (alt) {
         if (saveRestore) saveCursor();
         alt_ = true;
@@ -835,9 +874,11 @@ void Terminal::csi(uint8_t final) {
     }
     case 's': saveCursor(); break;
     case 'u': restoreCursor(); break;
-    case 't': // window operations: report the size in characters, ignore the rest
-        if (param(0, 0) == 18 && reply)
-            reply("\x1b[8;" + std::to_string(rows_) + ";" + std::to_string(cols_) + "t");
+    case 't': // window operations: report the size, in characters or pixels, and a cell's; ignore the rest
+        if (!reply) break;
+        if (param(0, 0) == 18) reply("\x1b[8;" + std::to_string(rows_) + ";" + std::to_string(cols_) + "t");
+        else if (param(0, 0) == 14) reply("\x1b[4;" + std::to_string(int(cellH_ * float(rows_))) + ";" + std::to_string(int(cellW_ * float(cols_))) + "t");
+        else if (param(0, 0) == 16) reply("\x1b[6;" + std::to_string(int(cellH_)) + ";" + std::to_string(int(cellW_)) + "t");
         break;
     default: break;
     }
