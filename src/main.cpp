@@ -233,9 +233,10 @@ void setClipboard(const std::string &text) {
 }
 
 std::string lastTitle = "glasswork";
+std::string givenTitle; // --title: the terminal's name, kept whatever its programs ask for
 
 void setTitle(const std::string &title) {
-    lastTitle = title.empty() ? "glasswork" : title;
+    lastTitle = !givenTitle.empty() ? givenTitle : title.empty() ? "glasswork" : title;
     if (window) glfwSetWindowTitle(window, lastTitle.c_str());
     if (!window || spaceFd >= 0) {
         std::vector<uint8_t> b;
@@ -1979,6 +1980,8 @@ int main(int argc, char **argv) {
             const bool help = a == "--help" || a == "-h";
             (help ? std::cout : std::cerr)
                 << "usage: glasswork [options] [-- program args…]\n"
+                   "  --title NAME        the terminal's name (the window's, the panel's in a space), kept\n"
+                   "                      whatever its programs ask for\n"
                    "  --ssh HOST          a session on another machine (ssh HOST); a path clicked in its\n"
                    "                      text is fetched from there and shown\n"
                    "  --share             show the connection code at once, for glasses running rcspace\n"
@@ -1996,6 +1999,7 @@ int main(int argc, char **argv) {
         }
     }
     if (!recordDir.empty()) std::system(("mkdir -p '" + recordDir + "'").c_str());
+    givenTitle = viewTitle;
     if (!viewFile.empty()) return runViewer(viewFile, viewTitle, spaceAddress, viewListen, cpu, snapshot, viewFrom, viewControl);
     if (!sshHost.empty()) {
         // The session, on a connection others can share: the files it names are copied over it.
@@ -2044,6 +2048,7 @@ int main(int argc, char **argv) {
     terminal.setCellSize(look.cellW, look.cellH);
     terminal.reply = [](const std::string &s) { pty.write(s); };
     terminal.titleChanged = [](const std::string &t) { setTitle(t); };
+    if (!givenTitle.empty()) setTitle(givenTitle);
 
     if (!pty.start(program, cols, rows, fw, fh)) {
         std::cerr << "glasswork: could not start the program\n";

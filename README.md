@@ -36,7 +36,8 @@ is typed in the window still goes to the terminal.
 A path in the terminal's text that can be shown (a PDF, an image, a `.rc` document) is
 underlined under the pointer, and a click on it (a tap, in a space) opens the file in a viewer:
 a window of its own, or a panel beside the terminal when it shows in a space. Arrows, the
-wheel or a click turn a PDF's pages. With `--ssh HOST` the terminal is a session on another
+wheel or a click turn a PDF's pages. `--title NAME` names the terminal (its window, its panel in a space), whatever its programs
+ask for. With `--ssh HOST` the terminal is a session on another
 machine (`ssh HOST`, its connection shared), and the file is fetched from there with `scp`
 over that connection: nothing to set up on the other machine, whose programs only have to
 print the path (absolute, or from the home; in a local session, also from where the program
