@@ -46,6 +46,8 @@ public:
 
     /** A picture, as an encoded file (PNG, JPEG) of width × height pixels; returns its id. */
     int bitmap(const std::vector<uint8_t> &encoded, int width, int height);
+    /** A picture the host has, by its name (the document carries the name only); returns its id. */
+    int bitmapNamed(const std::string &name, int width, int height);
     void drawBitmap(int bitmapId, float left, float top, float right, float bottom);
     /** Part of a picture (in its pixels), stretched over a rectangle. */
     void drawBitmapPart(int bitmapId, float srcL, float srcT, float srcR, float srcB, float left, float top, float right, float bottom);

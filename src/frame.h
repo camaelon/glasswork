@@ -37,6 +37,12 @@ struct FrameState {
     bool link = false;     // a path under the pointer, underlined: from linkFrom to linkTo
     TextPos linkFrom, linkTo;
     std::string notice;    // a word on what is going on (a file being fetched), at the bottom right
+    /**
+     * Pictures are in the document by name only ([pictureName]): whoever plays it has them
+     * (the window's player from the terminal, a space from the IMAGE frames sent before), so a
+     * picture is not sent again with every frame. Else each is in the document, as a PNG.
+     */
+    bool namedPictures = false;
 };
 
 /**
@@ -61,6 +67,9 @@ struct Overlay {
     std::string caption, caption2;
 };
 
+/** The name a picture goes by in a document: its id and which picture that id is now. */
+std::string pictureName(const TermImage &image);
+
 /** The share button's square, in pixels: left, top, right, bottom. */
 void shareButton(const Look &look, int width, float &l, float &t, float &r, float &b);
 /** The hide button's, left of it. */
@@ -68,10 +77,17 @@ void hideButton(const Look &look, int width, float &l, float &t, float &r, float
 
 /**
  * A page of a file being viewed, fitted in width × height pixels on a dark ground; [label]
- * (the page of how many) at the bottom, when there is one.
+ * (the page of how many) at the bottom, when there is one. [refresh]: 1 the refresh button at
+ * the top right, 2 lit (the file is being taken again), 0 none.
  */
 std::vector<uint8_t> buildPage(const Look &look, const std::vector<uint8_t> &picture, int pictureW, int pictureH,
-                               int width, int height, const std::string &label);
+                               int width, int height, const std::string &label, int refresh = 0);
+
+/** The viewer's refresh button (the file taken again), in pixels: a square at the top right. */
+void refreshButton(const Look &look, int width, float &l, float &t, float &r, float &b);
+
+/** Pixels (3 or 4 bytes each) as a PNG file. */
+std::vector<uint8_t> encodePng(const uint8_t *pixels, int w, int h, int bpp);
 
 /** The document for the screen as it is now, sized width × height pixels. */
 std::vector<uint8_t> buildFrame(const Terminal &term, const Look &look, const FrameState &state,

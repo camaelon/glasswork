@@ -189,6 +189,10 @@ uint32_t Look::resolve(const Color &c, bool fg) const {
     return foreground;
 }
 
+std::string pictureName(const TermImage &image) {
+    return "gw:" + std::to_string(image.id) + "-" + std::to_string(image.serial) + "-" + std::to_string(image.current);
+}
+
 void shareButton(const Look &look, int width, float &l, float &t, float &r, float &b) {
     const float side = std::round(look.cellH * 1.15f);
     r = float(width) - look.pad;
@@ -286,8 +290,61 @@ void drawCode(RcWriter &w, const Look &look, const Overlay &o, int width, int he
 
 } // namespace
 
+void refreshButton(const Look &look, int width, float &l, float &t, float &r, float &b) {
+    const float side = std::round(look.cellH * 1.9f);
+    r = float(width) - look.pad;
+    l = r - side;
+    t = look.pad;
+    b = t + side;
+}
+
+namespace {
+
+/** The refresh sign, [side] pixels square: an open ring with an arrow head at its end, on a round ground. */
+std::vector<uint8_t> refreshSign(int side, bool lit) {
+    const int ss = 4; // samples a pixel, each way
+    std::vector<uint8_t> px(size_t(side) * size_t(side) * 4);
+    const float c = float(side) / 2, ring = float(side) * 0.27f, half = float(side) * 0.045f;
+    const float gapFrom = -1.25f, gapTo = -0.25f; // the ring's opening, radians (up and to the right)
+    // The arrow head: at the opening's far end, pointing on round (clockwise on screen).
+    const float ex = c + ring * std::cos(gapTo), ey = c + ring * std::sin(gapTo);
+    const float tx = -std::sin(gapTo), ty = std::cos(gapTo); // the way the ring goes there
+    const float head = float(side) * 0.17f;
+    const float ax = ex - tx * head * 1.15f, ay = ey - ty * head * 1.15f;                 // its point
+    const float bx = ex + std::cos(gapTo) * head, by = ey + std::sin(gapTo) * head;       // its base, out
+    const float dx = ex - std::cos(gapTo) * head, dy = ey - std::sin(gapTo) * head;       // and in
+    auto side2 = [](float px, float py, float x1, float y1, float x2, float y2) { return (px - x2) * (y1 - y2) - (x1 - x2) * (py - y2); };
+    const uint8_t gr = lit ? 0x3A : 0x28, gg = lit ? 0x6E : 0x30, gb = lit ? 0xB8 : 0x40;
+    for (int y = 0; y < side; y++) {
+        for (int x = 0; x < side; x++) {
+            int ground = 0, sign = 0;
+            for (int j = 0; j < ss; j++) {
+                for (int i = 0; i < ss; i++) {
+                    const float fx = float(x) + (float(i) + 0.5f) / ss, fy = float(y) + (float(j) + 0.5f) / ss;
+                    const float d = std::hypot(fx - c, fy - c);
+                    if (d <= c) ground++;
+                    const float a = std::atan2(fy - c, fx - c);
+                    const bool onRing = std::fabs(d - ring) <= half && !(a > gapFrom && a < gapTo);
+                    const float s1 = side2(fx, fy, ax, ay, bx, by), s2 = side2(fx, fy, bx, by, dx, dy), s3 = side2(fx, fy, dx, dy, ax, ay);
+                    const bool inHead = !((s1 < 0 || s2 < 0 || s3 < 0) && (s1 > 0 || s2 > 0 || s3 > 0));
+                    if (onRing || inHead) sign++;
+                }
+            }
+            const float g = float(ground) / (ss * ss), s = float(sign) / (ss * ss);
+            uint8_t *o = px.data() + (size_t(y) * size_t(side) + size_t(x)) * 4;
+            o[0] = uint8_t(gr + (0xF2 - gr) * s);
+            o[1] = uint8_t(gg + (0xF4 - gg) * s);
+            o[2] = uint8_t(gb + (0xF7 - gb) * s);
+            o[3] = uint8_t(std::min(1.0f, std::max(g * 0.88f, s)) * 255);
+        }
+    }
+    return encodePng(px.data(), side, side, 4);
+}
+
+} // namespace
+
 std::vector<uint8_t> buildPage(const Look &look, const std::vector<uint8_t> &picture, int pictureW, int pictureH,
-                               int width, int height, const std::string &label) {
+                               int width, int height, const std::string &label, int refresh) {
     RcWriter w;
     w.header(width, height);
     w.paint(RcWriter::textPaint(look.fontSize));
@@ -312,6 +369,21 @@ std::vector<uint8_t> buildPage(const Look &look, const std::vector<uint8_t> &pic
         const int id = w.text(label);
         w.color(0xFFF2F4F7);
         w.textRun(id, 0, int(n), l + look.cellW, b - h + look.baseline + (h - look.cellH) / 2);
+    }
+    if (refresh) {
+        float l, t, r, b;
+        refreshButton(look, width, l, t, r, b);
+        const int side = int(r - l);
+        static std::vector<uint8_t> signs[2];
+        static int signSide[2] = {0, 0};
+        const int which = refresh == 2 ? 1 : 0;
+        if (signSide[which] != side) {
+            signs[which] = refreshSign(side, which == 1);
+            signSide[which] = side;
+        }
+        const int id = w.bitmap(signs[which], side, side);
+        w.color(0xFFFFFFFF);
+        w.drawBitmap(id, l, t, r, b);
     }
     return w.take();
 }
@@ -342,7 +414,10 @@ std::vector<uint8_t> buildFrame(const Terminal &term, const Look &look, const Fr
             const TermImage *image = term.image(p.image);
             if (!image || image->png.empty()) continue;
             auto id = bitmapIds.find(p.image);
-            if (id == bitmapIds.end()) id = bitmapIds.emplace(p.image, w.bitmap(image->png, image->width, image->height)).first;
+            if (id == bitmapIds.end()) {
+                id = bitmapIds.emplace(p.image, state.namedPictures ? w.bitmapNamed(pictureName(*image), image->width, image->height)
+                                                                    : w.bitmap(image->shown(), image->width, image->height)).first;
+            }
             float pw, ph;
             p.size(look.cellW, look.cellH, pw, ph);
             const float l = std::round(look.pad + float(p.col) * look.cellW) + float(p.offX);
@@ -422,7 +497,7 @@ std::vector<uint8_t> buildFrame(const Terminal &term, const Look &look, const Fr
         for (int x = 0; x < cols;) {
             const Cell &c = cells[size_t(x)];
             const Resolved &r = res[size_t(x)];
-            if (c.width == 0 || c.ch == ' ' || r.fg == r.bg) { x++; continue; }
+            if (c.width == 0 || c.ch == ' ' || c.ch == PLACEHOLDER || r.fg == r.bg) { x++; continue; }
             const float left = look.pad + float(x) * cw;
             if (c.ch >= 0x80) {
                 if (!drawShape(w, c.ch, edge(x), top, edge(x + c.width) - edge(x), chh, r.fg, r.bg)) {
@@ -448,6 +523,66 @@ std::vector<uint8_t> buildFrame(const Terminal &term, const Look &look, const Fr
             w.typeface(r.weight, r.italic);
             w.textRun(textId, at[size_t(x)], at[size_t(lastInk) + 1], left, top + look.baseline);
             x = lastInk + 1;
+        }
+
+        // Pictures placed by placeholders: each run of cells that go on from one another in a
+        // picture's row shows that strip of it, the picture fitted in its placement's cells.
+        if (!term.virtualPlacements().empty()) {
+            uint32_t prevId = 0;
+            int prevRow = -1, prevCol = -1;
+            for (int x = 0; x < cols;) {
+                const Cell &c = cells[size_t(x)];
+                if (c.ch != PLACEHOLDER) { prevRow = -1; x++; continue; }
+                // What the cell shows: as its marks say, else going on from the cell on its left.
+                auto resolve = [&](const Cell &cell, uint32_t &id, int &row, int &col) {
+                    id = cell.style.fg.kind == Color::Default ? 0 : cell.style.fg.value & (cell.style.fg.kind == Color::Rgb ? 0xFFFFFFu : 0xFFu);
+                    const bool follows = prevRow >= 0 && (id & 0xFFFFFF) == (prevId & 0xFFFFFF);
+                    if ((cell.phHas & 3) == 3) { row = cell.phRow; col = cell.phCol; }
+                    else if ((cell.phHas & 1) && follows && cell.phRow == prevRow) { row = prevRow; col = prevCol + 1; }
+                    else if (cell.phHas & 1) { row = cell.phRow; col = 0; }
+                    else if (follows) { row = prevRow; col = prevCol + 1; }
+                    else { row = 0; col = 0; }
+                    if (cell.phHas & 4) id |= uint32_t(cell.phMsb) << 24;
+                    else if (follows) id |= prevId & 0xFF000000u;
+                };
+                uint32_t id;
+                int prow, pcol;
+                resolve(c, id, prow, pcol);
+                int end = x + 1, lastCol = pcol;
+                prevId = id; prevRow = prow; prevCol = pcol;
+                while (end < cols && cells[size_t(end)].ch == PLACEHOLDER) {
+                    uint32_t nid;
+                    int nrow, ncol;
+                    resolve(cells[size_t(end)], nid, nrow, ncol);
+                    if (nid != id || nrow != prow || ncol != lastCol + 1) break;
+                    lastCol = ncol;
+                    prevCol = ncol;
+                    end++;
+                }
+                const TermImage *image = term.image(id);
+                const VirtualPlacement *v = image ? term.virtualPlacement(id, 0) : nullptr;
+                if (image && v && !image->png.empty() && prow < v->rows) {
+                    // The picture, fitted in the placement's cells and centered there.
+                    const float boxW = float(v->cols) * cw, boxH = float(v->rows) * chh;
+                    const float s = std::min(boxW / float(image->width), boxH / float(image->height));
+                    const float iw = float(image->width) * s, ih = float(image->height) * s;
+                    const float ox = (boxW - iw) / 2, oy = (boxH - ih) / 2;
+                    // The strip these cells are, in the box; what of the picture is in it.
+                    const float l = std::max(float(pcol) * cw, ox), r = std::min(float(lastCol + 1) * cw, ox + iw);
+                    const float t = std::max(float(prow) * chh, oy), b = std::min(float(prow + 1) * chh, oy + ih);
+                    if (r > l && b > t) {
+                        auto bid = bitmapIds.find(id);
+                        if (bid == bitmapIds.end()) {
+                            bid = bitmapIds.emplace(id, state.namedPictures ? w.bitmapNamed(pictureName(*image), image->width, image->height)
+                                                                            : w.bitmap(image->shown(), image->width, image->height)).first;
+                        }
+                        const float dx = edge(x) - float(pcol) * cw, dy = top - float(prow) * chh;
+                        w.color(0xFFFFFFFF);
+                        w.drawBitmapPart(bid->second, (l - ox) / s, (t - oy) / s, (r - ox) / s, (b - oy) / s, dx + l, dy + t, dx + r, dy + b);
+                    }
+                }
+                x = end;
+            }
         }
 
         // The path under the pointer, underlined.

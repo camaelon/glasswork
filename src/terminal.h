@@ -36,6 +36,11 @@ struct Cell {
     char32_t ch = ' ';
     Style style;
     uint8_t width = 1; // 2 for the first half of a wide character, 0 for its second half
+    // A picture's placeholder (the character PLACEHOLDER, colored with the picture's id): the
+    // row and column of the picture this cell shows and the id's top byte, as the marks after
+    // it said (phHas: 1 the row, 2 the column, 4 the byte).
+    uint16_t phRow = 0, phCol = 0;
+    uint8_t phMsb = 0, phHas = 0;
 };
 
 /** A row of cells, and whether it runs on into the next row (the program wrote past its end). */
@@ -60,6 +65,27 @@ struct TermImage {
     int width = 0, height = 0;
     std::vector<uint8_t> png;
     uint64_t serial = 0; // counts up: the newer the larger
+    // An animation: the frames after the first (each whole, as a PNG), how long each shows
+    // (milliseconds; gap: the first's), and where it is.
+    struct Frame { std::vector<uint8_t> png; int gap = 40; };
+    std::vector<Frame> more;
+    int gap = 40;
+    bool running = false;
+    int loopsLeft = -1;   // -1: for ever
+    int current = 0;      // the frame shown, from 0
+    double shownAt = 0;   // when it came up, seconds
+    int frames() const { return 1 + int(more.size()); }
+    const std::vector<uint8_t> &shown() const { return current > 0 && current <= int(more.size()) ? more[size_t(current) - 1].png : png; }
+    int gapOf(int frame) const { return std::max(1, frame == 0 ? gap : more[size_t(frame) - 1].gap); }
+};
+
+/** The character a program writes where a picture's cell goes (a placement by placeholders). */
+constexpr char32_t PLACEHOLDER = 0x10EEEE;
+
+/** A picture to show where its placeholders are written: fitted in cols × rows cells. */
+struct VirtualPlacement {
+    uint32_t image = 0, id = 0;
+    int cols = 1, rows = 1;
 };
 
 /** A picture shown: part of it (sx, sy, sw, sh) from a cell on, scrolling with the text. */
@@ -73,6 +99,7 @@ struct Placement {
     int offX = 0, offY = 0; // pixels into its first cell
     int askedCols = 0, askedRows = 0; // the cells it was asked to fill (0: its own size, or in proportion)
     int z = 0;              // below 0: under the text
+    uint32_t parentImage = 0, parentId = 0; // placed from another placement: it goes when that one does
     /** Its size on the screen, pixels, for cells of this size. */
     void size(float cellW, float cellH, float &w, float &h) const;
 };
@@ -132,9 +159,18 @@ public:
     /** Bumped on every change, so a frame is built only when something changed. */
     uint64_t generation() const { return generation_; }
 
+    /**
+     * Animated pictures brought to the frame due at [now] (seconds): the screen has changed if
+     * one moved on. When the next frame is due, or 0 if nothing is animating.
+     */
+    double animate(double now);
+
     /** A cell's size in pixels: pictures are placed and sized by it, and programs ask for it. */
     void setCellSize(float w, float h) { cellW_ = std::max(1.0f, w); cellH_ = std::max(1.0f, h); }
     const std::vector<Placement> &placements() const { return placements_; }
+    /** The placement by placeholders of a picture (the one with this id, else any), if it has one. */
+    const VirtualPlacement *virtualPlacement(uint32_t image, uint32_t id) const;
+    const std::vector<VirtualPlacement> &virtualPlacements() const { return virtuals_; }
     const TermImage *image(uint32_t id) const {
         const auto it = images_.find(id);
         return it == images_.end() ? nullptr : &it->second;
@@ -160,12 +196,25 @@ private:
     void graphicsCleared(bool history);
     std::map<uint32_t, TermImage> images_;
     std::vector<Placement> placements_;
+    std::vector<VirtualPlacement> virtuals_;
+    bool phOn_ = false; // the character before was a placeholder, at (phX_, phY_): marks number it
+    int phX_ = 0, phY_ = 0;
+    void placeholderMark(char32_t c);
     float cellW_ = 8, cellH_ = 16;
     std::string apc_;
     bool gfxChunked_ = false;
     std::string gfxKeys_, gfxData_;
     uint32_t gfxNextId_ = 0x40000000; // ids of ours, clear of those programs pick
     uint64_t gfxSerial_ = 0;
+    // The pixels (RGBA) of the frame added last to a picture: what the next frame is drawn over.
+    uint32_t canvasImage_ = 0;
+    int canvasFrame_ = 0;
+    std::vector<uint8_t> canvas_;
+    double clock_ = 0; // the time animate() was last told
+    struct Loaded;
+    bool graphicsLoad(const GraphicsKeys &k, const std::string &payload, bool probe, Loaded &out, std::string &error);
+    void graphicsFrame(const GraphicsKeys &k, const std::string &payload);
+    void graphicsAnimate(const GraphicsKeys &k);
     void byte(uint8_t c);
     void codepoint(char32_t c);
     void control(uint8_t c);

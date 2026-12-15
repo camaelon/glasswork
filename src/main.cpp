@@ -43,6 +43,8 @@
 #endif
 
 #include "include/core/SkBitmap.h"
+#include "include/core/SkData.h"
+#include "include/core/SkImage.h"
 #include "include/core/SkFont.h"
 #include "include/core/SkFontMetrics.h"
 #include "include/core/SkFontMgr.h"
@@ -82,7 +84,10 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <map>
+#include <memory>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <thread>
 
@@ -152,6 +157,7 @@ void gridFor(int widthPx, int heightPx, int &cols, int &rows) {
 
 std::atomic<int> spaceFd{-1}; // the connection to the space: in --space, or one that read our code
 std::atomic<bool> spaceLeft{false}; // a space that read our code went (the window goes on)
+std::atomic<bool> spaceNamed{false}; // the space keeps pictures by name (its WELCOME said so): sent once
 int spaceW = 0, spaceH = 0;   // the panel's size there, pixels
 std::mutex spaceLock;
 
@@ -200,7 +206,9 @@ void putStr(std::vector<uint8_t> &b, const std::string &s) {
 enum SpaceType : uint8_t {
     S_HELLO = 1, S_DOC = 2, S_TITLE = 3, S_CLIPBOARD = 4, S_BELL = 5,
     S_OPEN = 6, // i32 port: another program of ours waits there, to be shown beside this one
+    S_IMAGE = 7, // str name, then a picture (PNG) documents name from now on; none: forget it
     S_WELCOME = 20, S_KEY = 21, S_CHAR = 22, S_BUTTON = 23, S_MOVE = 24, S_SCROLL = 25, S_FOCUS = 26, S_RESIZE = 27, S_PASTE = 28,
+    S_CAN = 29, // i32: what the space can do. 1: it keeps pictures by name (S_IMAGE)
 };
 
 /** The size of what we draw on, in pixels. */
@@ -338,6 +346,7 @@ bool startListening() {
                 ::close(c);
                 continue;
             }
+            spaceNamed = false; // until it says so (S_CAN)
             wait = {0, 0};
             setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait);
             spaceFd = c;
@@ -473,6 +482,85 @@ void play(std::vector<uint8_t> bytes) {
 
 void updateHover();
 
+// ── Pictures by name ─────────────────────────────────────────────────────────────────────
+
+/** The terminal's picture a document names, for the window's player: decoded once, kept while it lives. */
+sk_sp<SkImage> pictureFor(int, const std::string &name) {
+    static std::map<std::string, sk_sp<SkImage>> decoded;
+    const auto have = decoded.find(name);
+    if (have != decoded.end()) return have->second;
+    unsigned id = 0;
+    unsigned long long serial = 0;
+    int frame = 0;
+    if (!term || sscanf(name.c_str(), "gw:%u-%llu-%d", &id, &serial, &frame) != 3) return nullptr;
+    const TermImage *image = term->image(id);
+    if (!image || image->serial != serial || frame < 0 || frame >= image->frames()) return nullptr;
+    const std::vector<uint8_t> &png = frame == 0 ? image->png : image->more[size_t(frame) - 1].png;
+    if (decoded.size() > 256) { // those of pictures that are no more
+        for (auto it = decoded.begin(); it != decoded.end();) {
+            unsigned i = 0;
+            unsigned long long s = 0;
+            sscanf(it->first.c_str(), "gw:%u-%llu", &i, &s);
+            const TermImage *still = term->image(i);
+            it = still && still->serial == s ? std::next(it) : decoded.erase(it);
+        }
+    }
+    sk_sp<SkImage> picture = SkImages::DeferredFromEncodedData(SkData::MakeWithCopy(png.data(), png.size()));
+    if (picture) {
+        if (sk_sp<SkImage> raster = picture->makeRasterImage()) picture = raster; // decoded now, once
+    }
+    decoded[name] = picture;
+    return picture;
+}
+
+/** The pictures on the screen the space does not have yet, sent to it; those that are no more, forgotten there. */
+void sendPictures() {
+    static std::set<std::string> has;
+    static int hasFd = -1;
+    if (hasFd != spaceFd) { // another connection: it has none
+        has.clear();
+        hasFd = spaceFd;
+    }
+    std::set<std::string> live;
+    const int back = std::min(frameState.scrolledBack, term->historySize());
+    const int64_t first = term->lineOfRow(0, back);
+    for (const Placement &p : term->placements()) {
+        const TermImage *image = term->image(p.image);
+        if (!image || p.alt != term->altScreen()) continue;
+        const std::string name = pictureName(*image);
+        live.insert(name);
+        const int row = int(p.line - first);
+        if (row + p.rows <= 0 || row >= term->rows() || has.count(name)) continue;
+        std::vector<uint8_t> b;
+        putStr(b, name);
+        b.insert(b.end(), image->shown().begin(), image->shown().end());
+        spaceSend(S_IMAGE, b);
+        has.insert(name);
+    }
+    for (const VirtualPlacement &v : term->virtualPlacements()) { // by placeholders: wherever they are written
+        const TermImage *image = term->image(v.image);
+        if (!image) continue;
+        const std::string name = pictureName(*image);
+        live.insert(name);
+        if (has.count(name)) continue;
+        std::vector<uint8_t> b;
+        putStr(b, name);
+        b.insert(b.end(), image->shown().begin(), image->shown().end());
+        spaceSend(S_IMAGE, b);
+        has.insert(name);
+    }
+    // Kept there while its picture shows (an animation's frames are sent once each, not at every turn).
+    std::set<std::string> pictures;
+    for (const std::string &name : live) pictures.insert(name.substr(0, name.rfind('-')));
+    for (auto it = has.begin(); it != has.end();) {
+        if (pictures.count(it->substr(0, it->rfind('-')))) { ++it; continue; }
+        std::vector<uint8_t> b;
+        putStr(b, *it);
+        spaceSend(S_IMAGE, b);
+        it = has.erase(it);
+    }
+}
+
 void buildAndPlay() {
     int fw, fh;
     surfaceSize(fw, fh);
@@ -480,6 +568,8 @@ void buildAndPlay() {
     const auto t0 = std::chrono::steady_clock::now();
     Overlay overlay;
     if (window) overlay = overlayNow(fw, fh);
+    // By name for the window's own player (it has the terminal's pictures), unless frames are kept.
+    frameState.namedPictures = window ? recordDir.empty() : spaceNamed.load();
     auto bytes = buildFrame(*term, look, frameState, fw, fh, window ? &overlay : nullptr);
     const auto t1 = std::chrono::steady_clock::now();
     frameBytes = bytes.size();
@@ -489,6 +579,7 @@ void buildAndPlay() {
         std::ofstream(name.str(), std::ios::binary).write(reinterpret_cast<const char *>(bytes.data()), long(bytes.size()));
     }
     if (!window) { // to the space, which plays it
+        if (spaceNamed) sendPictures();
         std::vector<uint8_t> b;
         b.reserve(bytes.size() + 8);
         putI32(b, fw);
@@ -497,7 +588,10 @@ void buildAndPlay() {
         spaceSend(S_DOC, b);
     } else {
         if (spaceFd >= 0) { // and to the space that read our code: the screen alone
-            const auto plain = buildFrame(*term, look, frameState, fw, fh);
+            FrameState forSpace = frameState;
+            forSpace.namedPictures = spaceNamed;
+            if (spaceNamed) sendPictures();
+            const auto plain = buildFrame(*term, look, forSpace, fw, fh);
             std::vector<uint8_t> b;
             b.reserve(plain.size() + 8);
             putI32(b, fw);
@@ -1023,6 +1117,9 @@ void openLink(const std::string &written) {
             }
         }
         std::vector<std::string> argv = {selfPath(), "--view", local, "--title", name};
+        if (!host.empty()) { // where it came from: the viewer's refresh button fetches it again
+            argv.insert(argv.end(), {"--from", host + ":" + written, "--control", control});
+        }
         bool ok = false;
         if (inSpace) {
             // The viewer waits on a port of its own, and says which: the space is asked to connect there.
@@ -1335,6 +1432,10 @@ void spaceInput(uint8_t type, const std::vector<uint8_t> &payload) {
         if (n >= 0 && end - p >= n) paste(std::string(reinterpret_cast<const char *>(p), size_t(n)));
         break;
     }
+    case S_CAN:
+        spaceNamed = (getI32(p, end) & 1) != 0;
+        dirty = true; // the frame again, its pictures by name
+        break;
     default: break;
     }
 }
@@ -1416,7 +1517,8 @@ int runSpace(const std::string &address, int cols, int rows, const std::vector<s
     while (!ended && !spaceGone) {
         const double t0 = now();
         syncNotice();
-        const int wait = int(std::max(0.0, std::min(blinkAt, t0 + 0.25) - t0) * 1000) + 1;
+        int wait = int(std::max(0.0, std::min(blinkAt, t0 + 0.25) - t0) * 1000) + 1;
+        if (const double frameDue = terminal.animate(t0)) wait = std::clamp(int((frameDue - t0) * 1000) + 1, 1, wait);
         pollfd fds[2] = {{pty.fd(), POLLIN, 0}, {spaceFd, POLLIN, 0}};
         poll(fds, 2, wait);
         if (fds[0].revents) {
@@ -1477,7 +1579,11 @@ int runSpace(const std::string &address, int cols, int rows, const std::vector<s
 // ── The viewer: a file's pages, in a window or as a panel in a space ─────────────────────
 
 struct Viewer {
-    Pages pages;
+    std::unique_ptr<Pages> pages = std::make_unique<Pages>();
+    std::string file;              // the file shown (a copy, when it was fetched)
+    std::string from, control;     // where it was fetched from (host:path), over which ssh connection
+    int refresh = 0;               // taking the file again: 1 asked (said on the page first), 2 now
+    std::string note;              // a word at the bottom in place of the page's number (what went wrong)
     std::vector<uint8_t> document; // a RemoteCompose file, shown as it is
     int page = 0;
     int w = 0, h = 0;              // the document's size, pixels
@@ -1491,7 +1597,8 @@ struct Viewer {
 constexpr int VIEW_SIDE = 1556; // a page's longer side in a space, pixels (A4: 1100 × 1556)
 
 void viewerTurn(int by) {
-    const int to = std::clamp(viewer.page + by, 0, std::max(0, viewer.pages.count() - 1));
+    if (!viewer.note.empty()) { viewer.note.clear(); viewer.dirty = true; }
+    const int to = std::clamp(viewer.page + by, 0, std::max(0, viewer.pages->count() - 1));
     if (to == viewer.page) return;
     viewer.page = to;
     viewer.dirty = true;
@@ -1503,12 +1610,84 @@ void viewerKey(int key, int action) {
     case GLFW_KEY_RIGHT: case GLFW_KEY_DOWN: case GLFW_KEY_PAGE_DOWN: case GLFW_KEY_SPACE: case GLFW_KEY_ENTER: viewerTurn(1); break;
     case GLFW_KEY_LEFT: case GLFW_KEY_UP: case GLFW_KEY_PAGE_UP: case GLFW_KEY_BACKSPACE: viewerTurn(-1); break;
     case GLFW_KEY_HOME: viewerTurn(-viewer.page); break;
-    case GLFW_KEY_END: viewerTurn(viewer.pages.count()); break;
+    case GLFW_KEY_END: viewerTurn(viewer.pages->count()); break;
+    case GLFW_KEY_R: case GLFW_KEY_F5:
+        if (action == GLFW_PRESS && !viewer.refresh) { viewer.refresh = 1; viewer.dirty = true; }
+        break;
     case GLFW_KEY_ESCAPE: case GLFW_KEY_Q:
         if (window) glfwSetWindowShouldClose(window, GLFW_TRUE);
         else ended = true;
         break;
     default: break;
+    }
+}
+
+/** The file read again into the viewer (its pages, or the document); false, with why, if it cannot be. */
+bool viewerLoad(std::string &why) {
+    const std::string &file = viewer.file;
+    if (file.size() > 3 && file.compare(file.size() - 3, 3, ".rc") == 0) {
+        std::ifstream in(file, std::ios::binary);
+        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        rccore::CoreDocument doc;
+        rccore::WireBuffer buffer(bytes.data(), bytes.size());
+        bool ok = false;
+        try { ok = !bytes.empty() && doc.initFromBuffer(buffer); } catch (const std::exception &) {}
+        if (!ok || doc.getWidth() <= 0 || doc.getHeight() <= 0) { why = "is not a RemoteCompose document that can be read"; return false; }
+        viewer.document.swap(bytes);
+        viewer.w = doc.getWidth();
+        viewer.h = doc.getHeight();
+        return true;
+    }
+    auto pages = std::make_unique<Pages>();
+    if (!pages->open(file)) { why = pages->error(); return false; }
+    viewer.pages = std::move(pages);
+    viewer.page = std::clamp(viewer.page, 0, std::max(0, viewer.pages->count() - 1));
+    viewer.shownPage = -1;
+    if (!window) { // in a space the panel is the page's size: the new first page's
+        const double aspect = viewer.pages->aspect(0);
+        viewer.w = aspect >= 1 ? VIEW_SIDE : int(std::lround(VIEW_SIDE * aspect));
+        viewer.h = aspect >= 1 ? int(std::lround(VIEW_SIDE / aspect)) : VIEW_SIDE;
+    }
+    return true;
+}
+
+/** The file taken again: fetched from where it came (scp, over the session's connection), then read anew. */
+void viewerRefresh() {
+    viewer.note.clear();
+    if (!viewer.from.empty()) {
+        const std::string fresh = viewer.file + ".new"; // the copy shown stays if this fails
+        std::vector<std::string> argv = {"scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"};
+        if (!viewer.control.empty()) { argv.push_back("-o"); argv.push_back("ControlPath=" + viewer.control); }
+        argv.push_back(viewer.from);
+        argv.push_back(fresh);
+        std::string out;
+        std::cerr << "glasswork: fetching " << viewer.from << " again (scp)\n";
+        if (runCommand(argv, &out) != 0 || rename(fresh.c_str(), viewer.file.c_str()) != 0) {
+            unlink(fresh.c_str());
+            while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+            std::string why = out.substr(out.rfind('\n') == std::string::npos ? 0 : out.rfind('\n') + 1);
+            if (why.rfind("scp: ", 0) == 0) why = why.substr(5);
+            viewer.note = "Not refreshed: " + (why.empty() ? std::string("the file could not be fetched") : why);
+            std::cerr << "glasswork: " << viewer.note << "\n";
+            return;
+        }
+    }
+    std::string why;
+    if (!viewerLoad(why)) {
+        viewer.note = "Not refreshed: the file " + why;
+        std::cerr << "glasswork: " << viewer.file << " " << why << "\n";
+    } else {
+        std::cerr << "glasswork: " << viewer.file << " read again\n";
+    }
+}
+
+/** After a frame is out: a refresh asked for is done now (the page said so first), and shown. */
+void viewerAfterFrame() {
+    if (viewer.refresh == 1) {
+        viewer.refresh = 2;
+        viewerRefresh();
+        viewer.refresh = 0;
+        viewer.dirty = true;
     }
 }
 
@@ -1518,32 +1697,47 @@ void viewerScroll(double dy) {
     else if (viewer.wheel >= 1) { viewerTurn(-1); viewer.wheel = 0; }
 }
 
-/** A click at [x] of the width: the page before in its left third, else the next. */
-void viewerClick(double x) { viewerTurn(x < 1.0 / 3 ? -1 : 1); }
+/** A click at (x, y), pixels of the document: on the refresh button, else the page before in the left third, else the next. */
+void viewerClick(double x, double y) {
+    if (viewer.document.empty()) {
+        float l, t, r, b;
+        refreshButton(look, viewer.w, l, t, r, b);
+        if (x >= l && x <= r && y >= t && y <= b) {
+            if (!viewer.refresh) { viewer.refresh = 1; viewer.dirty = true; }
+            return;
+        }
+    }
+    viewerTurn(x < viewer.w / 3.0 ? -1 : 1);
+}
 
 std::string viewerTitle() {
-    return viewer.pages.count() > 1 ? viewer.title + " · " + std::to_string(viewer.page + 1) + " / " + std::to_string(viewer.pages.count()) : viewer.title;
+    return viewer.pages->count() > 1 ? viewer.title + " · " + std::to_string(viewer.page + 1) + " / " + std::to_string(viewer.pages->count()) : viewer.title;
 }
 
 /** The document for the page shown, in the viewer's size. */
 std::vector<uint8_t> viewerDoc() {
     if (!viewer.document.empty()) return viewer.document;
-    const double a = viewer.pages.aspect(viewer.page);
+    const double a = viewer.pages->aspect(viewer.page);
     // The page's longer side once it fits.
     const double fitW = std::min(double(viewer.w), double(viewer.h) * a), fitH = fitW / a;
     const int side = std::clamp(int(std::lround(std::max(fitW, fitH))), 64, 4096);
     if (viewer.shownPage != viewer.page || viewer.shownSide != side) {
-        viewer.shown = viewer.pages.render(viewer.page, side);
+        viewer.shown = viewer.pages->render(viewer.page, side);
         viewer.shownPage = viewer.page;
         viewer.shownSide = side;
     }
-    const std::string label = viewer.pages.count() > 1 ? std::to_string(viewer.page + 1) + " / " + std::to_string(viewer.pages.count()) : "";
-    return buildPage(look, viewer.shown.bytes, viewer.shown.width, viewer.shown.height, viewer.w, viewer.h, label);
+    std::string label = viewer.pages->count() > 1 ? std::to_string(viewer.page + 1) + " / " + std::to_string(viewer.pages->count()) : "";
+    if (viewer.refresh) label = "Refreshing ...";
+    else if (!viewer.note.empty()) label = viewer.note;
+    return buildPage(look, viewer.shown.bytes, viewer.shown.width, viewer.shown.height, viewer.w, viewer.h, label, viewer.refresh ? 2 : 1);
 }
 
 /** Shows [file]: in the space at [spaceAddress], in one that connects to us ([listen]), or in a window. */
 int runViewer(const std::string &file, const std::string &title, const std::string &spaceAddress, bool listen, bool cpu,
-              const std::string &snapshot) {
+              const std::string &snapshot, const std::string &from, const std::string &control) {
+    viewer.file = file;
+    viewer.from = from;
+    viewer.control = control;
     viewer.title = title.empty() ? file.substr(file.rfind('/') == std::string::npos ? 0 : file.rfind('/') + 1) : title;
     const bool rc = file.size() > 3 && file.compare(file.size() - 3, 3, ".rc") == 0;
     double aspect = 1;
@@ -1561,11 +1755,11 @@ int runViewer(const std::string &file, const std::string &title, const std::stri
         viewer.w = doc.getWidth();
         viewer.h = doc.getHeight();
     } else {
-        if (!viewer.pages.open(file)) {
-            std::cerr << "glasswork: " << file << " " << viewer.pages.error() << "\n";
+        if (!viewer.pages->open(file)) {
+            std::cerr << "glasswork: " << file << " " << viewer.pages->error() << "\n";
             return 1;
         }
-        aspect = viewer.pages.aspect(0);
+        aspect = viewer.pages->aspect(0);
         viewer.w = aspect >= 1 ? VIEW_SIDE : int(std::lround(VIEW_SIDE * aspect));
         viewer.h = aspect >= 1 ? int(std::lround(VIEW_SIDE / aspect)) : VIEW_SIDE;
     }
@@ -1609,7 +1803,7 @@ int runViewer(const std::string &file, const std::string &title, const std::stri
             spaceSend(S_HELLO, hello);
             if (!spaceRead(type, payload) || type != S_WELCOME) return 1;
         }
-        double mx = 0;
+        double mx = 0, my = 0;
         std::string titled;
         while (!ended) {
             if (viewer.dirty) {
@@ -1627,6 +1821,7 @@ int runViewer(const std::string &file, const std::string &title, const std::stri
                     putStr(t, titled);
                     spaceSend(S_TITLE, t);
                 }
+                if (viewer.refresh == 1) { viewerAfterFrame(); continue; }
             }
             if (ended || !spaceRead(type, payload)) break;
             const uint8_t *p = payload.data(), *end = p + payload.size();
@@ -1637,10 +1832,10 @@ int runViewer(const std::string &file, const std::string &title, const std::stri
                 viewerKey(key, getI32(p, end));
                 break;
             }
-            case S_MOVE: mx = getF32(p, end); break;
+            case S_MOVE: mx = getF32(p, end); my = getF32(p, end); break;
             case S_BUTTON: {
                 const int button = getI32(p, end), action = getI32(p, end);
-                if (button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_PRESS) viewerClick(mx / std::max(1, viewer.w));
+                if (button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_PRESS) viewerClick(mx, my);
                 break;
             }
             case S_SCROLL: {
@@ -1688,7 +1883,7 @@ int runViewer(const std::string &file, const std::string &title, const std::stri
         int ww, wh;
         glfwGetCursorPos(w, &x, &y);
         glfwGetWindowSize(w, &ww, &wh);
-        viewerClick(x / std::max(1, ww));
+        viewerClick(x / std::max(1, ww) * viewer.w, y / std::max(1, wh) * viewer.h);
     });
     glfwSetFramebufferSizeCallback(window, [](GLFWwindow *, int, int) { viewer.dirty = true; });
     std::string titled = viewerTitle();
@@ -1714,6 +1909,7 @@ int runViewer(const std::string &file, const std::string &title, const std::stri
                 titled = viewerTitle();
                 glfwSetWindowTitle(window, titled.c_str());
             }
+            if (viewer.refresh == 1) { viewerAfterFrame(); continue; }
         }
         glfwWaitEventsTimeout(0.5);
     }
@@ -1739,7 +1935,7 @@ int main(int argc, char **argv) {
     std::vector<std::string> program;
     std::string spaceAddress;
     bool share = false;
-    std::string viewFile, viewTitle;
+    std::string viewFile, viewTitle, viewFrom, viewControl;
     bool viewListen = false;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
@@ -1759,6 +1955,8 @@ int main(int argc, char **argv) {
         else if (a == "--view") viewFile = next();
         else if (a == "--title") viewTitle = next();
         else if (a == "--listen") viewListen = true;
+        else if (a == "--from") viewFrom = next();
+        else if (a == "--control") viewControl = next();
         else if (a == "--in-use") screenHidden = true;
         else if (a == "--type") {
             const std::string v = next();
@@ -1786,7 +1984,8 @@ int main(int argc, char **argv) {
                    "  --share             show the connection code at once, for glasses running rcspace\n"
                    "  --in-use            shown on glasses, the window says \"In use\" and keeps the screen to them\n"
                    "  --space HOST:PORT   no window: show the terminal in an rcspace\n"
-                   "  --view FILE         no terminal: show a file (PDF, image, .rc); --title NAME\n"
+                   "  --view FILE         no terminal: show a file (PDF, image, .rc); --title NAME;\n"
+                   "                      --from HOST:PATH: what its refresh button (or R) fetches again\n"
                    "  --font-size PT      the text's size (13)\n"
                    "  --size COLSxROWS    the terminal's size (100x30)\n"
                    "  --cpu               draw without the GPU\n"
@@ -1797,7 +1996,7 @@ int main(int argc, char **argv) {
         }
     }
     if (!recordDir.empty()) std::system(("mkdir -p '" + recordDir + "'").c_str());
-    if (!viewFile.empty()) return runViewer(viewFile, viewTitle, spaceAddress, viewListen, cpu, snapshot);
+    if (!viewFile.empty()) return runViewer(viewFile, viewTitle, spaceAddress, viewListen, cpu, snapshot, viewFrom, viewControl);
     if (!sshHost.empty()) {
         // The session, on a connection others can share: the files it names are copied over it.
         const char *home = getenv("HOME");
@@ -1882,7 +2081,8 @@ int main(int argc, char **argv) {
     blinkAt = start + 0.6;
     while (!glfwWindowShouldClose(window)) {
         const double t0 = now();
-        const double wait = std::max(0.0, std::min(blinkAt, t0 + 0.25) - t0);
+        double wait = std::max(0.0, std::min(blinkAt, t0 + 0.25) - t0);
+        if (const double frameDue = terminal.animate(t0)) wait = std::clamp(frameDue - t0, 0.0, wait); // an animated picture's next frame
         glfwWaitEventsTimeout(std::max(wait, 0.001));
         syncNotice();
 
@@ -1980,6 +2180,7 @@ int main(int argc, char **argv) {
             buildAndPlay();
             glfwGetFramebufferSize(window, &fw, &fh);
             ensureSurface(fw, fh);
+            if (g.paintCtx) g.paintCtx->setUrlImageResolver(pictureFor);
             renderFrame(0);
             if (debug) {
                 std::cerr << "frame " << terminal.cols() << "x" << terminal.rows() << " · " << frameBytes << " bytes · build "

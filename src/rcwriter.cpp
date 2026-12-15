@@ -92,6 +92,17 @@ int RcWriter::bitmap(const std::vector<uint8_t> &encoded, int width, int height)
     return id;
 }
 
+int RcWriter::bitmapNamed(const std::string &name, int width, int height) {
+    const int id = nextId_++;
+    op(DATA_BITMAP);
+    i32(id);
+    i32(width);
+    i32(height | (1 << 16)); // its encoding: 1, a URL the host serves
+    i32(int32_t(name.size()));
+    b_.insert(b_.end(), name.begin(), name.end());
+    return id;
+}
+
 void RcWriter::drawBitmap(int bitmapId, float left, float top, float right, float bottom) {
     op(DRAW_BITMAP);
     i32(bitmapId);

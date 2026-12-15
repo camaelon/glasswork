@@ -73,6 +73,7 @@ Terminal::Terminal(int cols, int rows) : cols_(std::max(cols, 1)), rows_(std::ma
 void Terminal::reset() {
     images_.clear();
     placements_.clear();
+    virtuals_.clear();
     gfxChunked_ = false;
     lines_.assign(size_t(rows_), blankLine());
     altLines_.assign(size_t(rows_), blankLine());
@@ -158,7 +159,9 @@ void Terminal::reflow(int cols, int rows) {
     std::vector<Line> logical;
     Line acc;
     size_t cursorLine = 0, cursorOffset = 0;
+    std::vector<size_t> rowLogical; // each row taken: the line it is part of (for the pictures)
     auto take = [&](Line &l, bool cursorRow) {
+        rowLogical.push_back(logical.size());
         if (cursorRow) {
             cursorLine = logical.size();
             cursorOffset = acc.size() + size_t(cx);
@@ -178,7 +181,9 @@ void Terminal::reflow(int cols, int rows) {
     // Cut again at the new width; a wide character that does not fit goes to the next row.
     std::vector<Line> out;
     int newCx = 0, newCy = 0;
+    std::vector<size_t> logicalStart(logical.size() + 1, 0);
     for (size_t i = 0; i < logical.size(); i++) {
+        logicalStart[i] = out.size();
         const Line &l = logical[i];
         const bool hasCursor = i == cursorLine;
         size_t pos = 0;
@@ -209,6 +214,17 @@ void Terminal::reflow(int cols, int rows) {
         } while (pos < l.size());
     }
     if (out.empty()) out.push_back(Line(size_t(cols), Cell{}));
+    // The pictures go where their lines went: as far into the line as they were.
+    logicalStart[logical.size()] = out.size();
+    for (Placement &p : placements_) {
+        if (p.alt || p.line < dropped_) continue;
+        const size_t k = size_t(p.line - dropped_);
+        if (k >= rowLogical.size()) { p.line = dropped_ + int64_t(out.size() + (k - rowLogical.size())); continue; }
+        const size_t li = std::min(rowLogical[k], logical.size());
+        size_t firstRow = k;
+        while (firstRow > 0 && rowLogical[firstRow - 1] == rowLogical[k]) firstRow--;
+        p.line = dropped_ + int64_t(logicalStart[li] + (k - firstRow));
+    }
 
     // The last rows are the screen; the cursor's row must be one of them.
     while (int(out.size()) > rows && newCy < int(out.size()) - rows && emptyLine(out.back())) out.pop_back();
@@ -530,9 +546,11 @@ void Terminal::codepoint(char32_t c) {
 void Terminal::put(char32_t c) {
     const int w = charWidth(c);
     auto &scr = screen();
-    if (w == 0) { // a combining mark: kept out (the cell holds one character)
+    if (w == 0) { // a combining mark: kept out (the cell holds one character), but for a placeholder's
+        if (phOn_) placeholderMark(c);
         return;
     }
+    phOn_ = false;
     if (pendingWrap_ && autowrap_) {
         scr[size_t(cy_)].wrapped = true;
         cx_ = 0;
@@ -563,6 +581,11 @@ void Terminal::put(char32_t c) {
     cell.style = style_;
     cell.width = uint8_t(w);
     line[size_t(cx_)] = cell;
+    if (c == PLACEHOLDER) {
+        phOn_ = true;
+        phX_ = cx_;
+        phY_ = cy_;
+    }
     if (w == 2) {
         Cell rest = cell;
         rest.ch = ' ';

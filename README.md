@@ -48,8 +48,19 @@ Programs can show pictures in the terminal with the kitty graphics protocol (`ki
 not, sent in the command (in chunks too: what works over ssh) or, from a program of this
 machine, by a file or shared memory; shown at their size or over the cells asked for, a part
 of them too, under or over the text, scrolling with it; deleted by id, number, cell or all.
-Each picture is in the screen's document as a PNG. Not done: animation, placements by Unicode
-placeholders (what tmux needs) or relative to another.
+Also: placements by Unicode placeholders (`U=1`, then U+10EEEE cells colored with the
+picture's id: what tmux passes on), placements by another one (`P`, `Q`, `H`, `V`), and
+animation (`a=f` frames, `a=a` to run it; a frame is drawn over the one added last, or over
+none). A resize that wraps the text again takes the pictures along with their lines.
+
+A document names its pictures (`gw:<id>-<serial>-<frame>`, a bitmap by URL) when whoever plays
+it keeps them: the window's own player, which has the terminal's, and a space that said so
+(`CAN`), to which each is sent once (`IMAGE`) and forgotten when it is gone. To any other space
+each picture goes in every document, as a PNG.
+
+The viewer has a refresh button at its top right (or R, F5): the file is fetched again from
+where it came (`--from HOST:PATH`, set for a file of an `--ssh` session) and read anew; a file
+of this machine is read again. If that fails the page shown stays, with a word on why.
 
 For testing: `--snapshot FILE --after S` writes the window as a PNG and quits;
 `--type 'TEXT@S'` types TEXT S seconds in (`\n \r \t \e \xNN`); `--drag X1,Y1,X2,Y2@S`,
