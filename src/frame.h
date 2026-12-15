@@ -17,6 +17,7 @@ struct Look {
     float cellH = 32;     // a row's height
     float baseline = 24;  // from a row's top
     float pad = 12;       // around the grid
+    float top = 0;        // the tab bar's height, above the grid (0: no bar)
     uint32_t background = 0xFF0F1218;
     uint32_t foreground = 0xFFD6DCE4;
     uint32_t cursor = 0xFFF2C46D;
@@ -37,6 +38,9 @@ struct FrameState {
     bool link = false;     // a path under the pointer, underlined: from linkFrom to linkTo
     TextPos linkFrom, linkTo;
     std::string notice;    // a word on what is going on (a file being fetched), at the bottom right
+    std::vector<std::string> tabs; // the tabs' names, in the bar at the top (when Look::top is not 0)
+    int tabNow = 0;                // the one shown
+    int pictureKey = 0;            // which terminal this is, in its pictures' names
     /**
      * Pictures are in the document by name only ([pictureName]): whoever plays it has them
      * (the window's player from the terminal, a space from the IMAGE frames sent before), so a
@@ -68,7 +72,14 @@ struct Overlay {
 };
 
 /** The name a picture goes by in a document: its id and which picture that id is now. */
-std::string pictureName(const TermImage &image);
+std::string pictureName(const TermImage &image, int key);
+
+/** The tab bar's parts, in pixels across: each tab, the × that closes the one shown, the + for another. */
+struct TabBar {
+    std::vector<std::pair<float, float>> tabs;
+    float closeL = 0, closeR = 0, plusL = 0, plusR = 0;
+};
+TabBar tabBar(const Look &look, int width, int count, int current);
 
 /** The share button's square, in pixels: left, top, right, bottom. */
 void shareButton(const Look &look, int width, float &l, float &t, float &r, float &b);

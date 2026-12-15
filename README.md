@@ -36,7 +36,14 @@ is typed in the window still goes to the terminal.
 A path in the terminal's text that can be shown (a PDF, an image, a `.rc` document) is
 underlined under the pointer, and a click on it (a tap, in a space) opens the file in a viewer:
 a window of its own, or a panel beside the terminal when it shows in a space. Arrows, the
-wheel or a click turn a PDF's pages. `--title NAME` names the terminal (its window, its panel in a space), whatever its programs
+wheel or a click turn a PDF's pages. Tabs: Cmd-T opens another (the same program: the shell, or the `--ssh` session, over the
+connection the first one made), Cmd-W closes the one shown (the window, with the last),
+Cmd-1…9, Cmd-Shift-[ and ], Ctrl-Tab go from one to another. From the second tab on a bar at
+the top names them (`--tabs`: from the start): a click shows a tab, × closes it, + opens one;
+a space that shows the terminal gets the bar too, and its taps do the same. Each tab's program
+runs on while another is shown, and a tab closes when its program ends.
+
+`--title NAME` names the terminal (its window, its panel in a space), whatever its programs
 ask for. With `--ssh HOST` the terminal is a session on another
 machine (`ssh HOST`, its connection shared), and the file is fetched from there with `scp`
 over that connection: nothing to set up on the other machine, whose programs only have to

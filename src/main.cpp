@@ -97,8 +97,9 @@ using namespace rcplayer;
 namespace {
 
 GLFWwindow *window = nullptr; // none in an rcspace
-Pty pty;
-Terminal *term = nullptr;
+Pty soloPty;
+Pty *pty = &soloPty;          // the program typed to: the tab shown's
+Terminal *term = nullptr;     // and its terminal
 Look look;
 FrameState frameState;
 float pointSize = 13;
@@ -119,6 +120,35 @@ bool mouseHeld[3] = {};
 bool ctrlHeld = false;
 double mouseX = 0, mouseY = 0;
 double wheelRest = 0;         // scroll amounts below a line, kept for the next event
+
+// ── Tabs: each a program of its own and its terminal; one is shown ───────────────────────
+
+struct Tab {
+    int key = 0;                  // which it is, for good (in its pictures' names)
+    Pty pty;
+    std::unique_ptr<Terminal> terminal;
+    std::thread reader;
+    std::mutex lock;
+    std::string pending;          // read from its program, not yet given to its terminal
+    std::atomic<bool> ended{false}, closing{false};
+    std::string title = "shell";  // as its program asked
+    int scrolledBack = 0;         // kept while another is shown
+};
+std::vector<std::unique_ptr<Tab>> tabs; // none in a space (--space): one terminal there
+int tabNow = 0;
+std::vector<std::string> tabProgram;    // what a tab runs: the shell, or the ssh session
+bool tabsAlways = false;                // --tabs: the bar even for one
+int lastStatus = 0;                     // how the program that ended last did
+
+/** Every terminal and its program: the tabs', or the only one. */
+template <typename F>
+void eachTerminal(F fn) {
+    if (tabs.empty()) {
+        if (term) fn(*term, *pty);
+        return;
+    }
+    for (auto &t : tabs) fn(*t->terminal, t->pty);
+}
 
 // ── Metrics ──────────────────────────────────────────────────────────────────────────────
 
@@ -145,12 +175,12 @@ void measure() {
     look.cellH = std::ceil((m.fDescent - m.fAscent) * 1.12f);
     look.baseline = std::round((look.cellH - (m.fDescent - m.fAscent)) / 2 - m.fAscent);
     look.pad = std::round(8 * pixelScale);
-    if (term) term->setCellSize(look.cellW, look.cellH);
+    eachTerminal([](Terminal &t, Pty &) { t.setCellSize(look.cellW, look.cellH); });
 }
 
 void gridFor(int widthPx, int heightPx, int &cols, int &rows) {
     cols = std::max(2, int((float(widthPx) - 2 * look.pad) / look.cellW));
-    rows = std::max(1, int((float(heightPx) - 2 * look.pad) / look.cellH));
+    rows = std::max(1, int((float(heightPx) - 2 * look.pad - look.top) / look.cellH));
 }
 
 // ── The host: a window of our own, or a panel of an rcspace ─────────────────────────────
@@ -237,6 +267,7 @@ std::string givenTitle; // --title: the terminal's name, kept whatever its progr
 
 void setTitle(const std::string &title) {
     lastTitle = !givenTitle.empty() ? givenTitle : title.empty() ? "glasswork" : title;
+    dirty = true; // (the tab bar says it too)
     if (window) glfwSetWindowTitle(window, lastTitle.c_str());
     if (!window || spaceFd >= 0) {
         std::vector<uint8_t> b;
@@ -492,17 +523,18 @@ sk_sp<SkImage> pictureFor(int, const std::string &name) {
     if (have != decoded.end()) return have->second;
     unsigned id = 0;
     unsigned long long serial = 0;
-    int frame = 0;
-    if (!term || sscanf(name.c_str(), "gw:%u-%llu-%d", &id, &serial, &frame) != 3) return nullptr;
+    int frame = 0, key = 0;
+    if (!term || sscanf(name.c_str(), "gw:%d.%u-%llu-%d", &key, &id, &serial, &frame) != 4 || key != frameState.pictureKey) return nullptr;
     const TermImage *image = term->image(id);
     if (!image || image->serial != serial || frame < 0 || frame >= image->frames()) return nullptr;
     const std::vector<uint8_t> &png = frame == 0 ? image->png : image->more[size_t(frame) - 1].png;
-    if (decoded.size() > 256) { // those of pictures that are no more
+    if (decoded.size() > 256) { // those of pictures that are no more, or of another tab
         for (auto it = decoded.begin(); it != decoded.end();) {
             unsigned i = 0;
             unsigned long long s = 0;
-            sscanf(it->first.c_str(), "gw:%u-%llu", &i, &s);
-            const TermImage *still = term->image(i);
+            int f = 0, k = 0;
+            sscanf(it->first.c_str(), "gw:%d.%u-%llu-%d", &k, &i, &s, &f);
+            const TermImage *still = k == frameState.pictureKey ? term->image(i) : nullptr;
             it = still && still->serial == s ? std::next(it) : decoded.erase(it);
         }
     }
@@ -528,7 +560,7 @@ void sendPictures() {
     for (const Placement &p : term->placements()) {
         const TermImage *image = term->image(p.image);
         if (!image || p.alt != term->altScreen()) continue;
-        const std::string name = pictureName(*image);
+        const std::string name = pictureName(*image, frameState.pictureKey);
         live.insert(name);
         const int row = int(p.line - first);
         if (row + p.rows <= 0 || row >= term->rows() || has.count(name)) continue;
@@ -541,7 +573,7 @@ void sendPictures() {
     for (const VirtualPlacement &v : term->virtualPlacements()) { // by placeholders: wherever they are written
         const TermImage *image = term->image(v.image);
         if (!image) continue;
-        const std::string name = pictureName(*image);
+        const std::string name = pictureName(*image, frameState.pictureKey);
         live.insert(name);
         if (has.count(name)) continue;
         std::vector<uint8_t> b;
@@ -705,7 +737,7 @@ void send(const std::string &s) {
     }
     frameState.cursorOn = true;
     blinkAt = now() + 0.6;
-    pty.write(s);
+    pty->write(s);
 }
 
 /** xterm's modifier parameter: 1 + shift + 2·alt + 4·ctrl. */
@@ -741,8 +773,11 @@ void setPointSize(float pt) {
     gridFor(fw, fh, cols, rows);
     clearSelection();
     frameState.scrolledBack = 0;
-    term->resize(cols, rows);
-    pty.resize(cols, rows, fw, fh);
+    for (auto &t : tabs) t->scrolledBack = 0;
+    eachTerminal([&](Terminal &t, Pty &p) {
+        t.resize(cols, rows);
+        p.resize(cols, rows, fw, fh);
+    });
     dirty = true;
 }
 
@@ -755,13 +790,31 @@ void scrollBack(int lines) {
     }
 }
 
+void newTab();
+void selectTab(int index);
+void closeTab(int index);
+
 void onKey(GLFWwindow *, int key, int, int action, int mods) {
     if (key == GLFW_KEY_LEFT_CONTROL || key == GLFW_KEY_RIGHT_CONTROL) ctrlHeld = action != GLFW_RELEASE;
     if (action == GLFW_RELEASE) return;
     if (codeShown && key == GLFW_KEY_ESCAPE) { hideCode(); return; } // the code put away
     if (mods & GLFW_MOD_SUPER) {
         switch (key) {
-        case GLFW_KEY_Q: case GLFW_KEY_W: if (window) glfwSetWindowShouldClose(window, GLFW_TRUE); break;
+        case GLFW_KEY_Q: if (window) glfwSetWindowShouldClose(window, GLFW_TRUE); break;
+        case GLFW_KEY_W: // the tab shown; the window with the last
+            if (!tabs.empty()) closeTab(tabNow);
+            else if (window) glfwSetWindowShouldClose(window, GLFW_TRUE);
+            break;
+        case GLFW_KEY_T: newTab(); break;
+        case GLFW_KEY_LEFT_BRACKET: case GLFW_KEY_RIGHT_BRACKET: // (with Shift, as elsewhere: the tab before, the next)
+            if ((mods & GLFW_MOD_SHIFT) && tabs.size() > 1) {
+                selectTab((tabNow + (key == GLFW_KEY_RIGHT_BRACKET ? 1 : int(tabs.size()) - 1)) % int(tabs.size()));
+            }
+            break;
+        case GLFW_KEY_1: case GLFW_KEY_2: case GLFW_KEY_3: case GLFW_KEY_4: case GLFW_KEY_5:
+        case GLFW_KEY_6: case GLFW_KEY_7: case GLFW_KEY_8: case GLFW_KEY_9:
+            if (key - GLFW_KEY_1 < int(tabs.size())) selectTab(key - GLFW_KEY_1);
+            break;
         case GLFW_KEY_V:
             if (window) {
                 if (const char *text = glfwGetClipboardString(window)) paste(text);
@@ -780,6 +833,10 @@ void onKey(GLFWwindow *, int key, int, int action, int mods) {
         return;
     }
     const bool ctrl = mods & GLFW_MOD_CONTROL, alt = mods & GLFW_MOD_ALT, shift = mods & GLFW_MOD_SHIFT;
+    if (ctrl && key == GLFW_KEY_TAB && tabs.size() > 1) { // the next tab, or (Shift) the one before
+        selectTab((tabNow + (shift ? int(tabs.size()) - 1 : 1)) % int(tabs.size()));
+        return;
+    }
     const int rows = term->rows();
     std::string out;
     switch (key) {
@@ -846,7 +903,7 @@ void onChar(GLFWwindow *, unsigned int codepoint) {
 void cellAt(double x, double y, int &col, int &row) {
     const float sx = pixelScale, sy = pixelScale;
     col = std::clamp(int((float(x) * sx - look.pad) / look.cellW), 0, term->cols() - 1) + 1;
-    row = std::clamp(int((float(y) * sy - look.pad) / look.cellH), 0, term->rows() - 1) + 1;
+    row = std::clamp(int((float(y) * sy - look.pad - look.top) / look.cellH), 0, term->rows() - 1) + 1;
 }
 
 // ── Selection ────────────────────────────────────────────────────────────────────────────
@@ -862,7 +919,7 @@ struct Selection {
 TextPos posAt(double x, double y) {
     const float sx = pixelScale, sy = pixelScale;
     const int col = std::clamp(int(std::floor((float(x) * sx - look.pad) / look.cellW)), 0, term->cols() - 1);
-    const int row = std::clamp(int(std::floor((float(y) * sy - look.pad) / look.cellH)), 0, term->rows() - 1);
+    const int row = std::clamp(int(std::floor((float(y) * sy - look.pad - look.top) / look.cellH)), 0, term->rows() - 1);
     return {term->lineOfRow(row, frameState.scrolledBack), col};
 }
 
@@ -920,6 +977,109 @@ void selectAll() {
     dirty = true;
 }
 
+
+// ── Tabs made, shown, closed ─────────────────────────────────────────────────────────────
+
+/** The bar's names and height brought up to date; the grid is cut again if the bar came or went. */
+void syncTabs() {
+    frameState.tabs.clear();
+    for (auto &t : tabs) frameState.tabs.push_back(t->title);
+    frameState.tabNow = tabNow;
+    const float top = tabs.size() > 1 || (tabsAlways && !tabs.empty()) ? std::round(look.cellH * 1.5f) : 0;
+    if (top != look.top) {
+        look.top = top;
+        int fw, fh, cols, rows;
+        surfaceSize(fw, fh);
+        gridFor(fw, fh, cols, rows);
+        frameState.scrolledBack = 0;
+        eachTerminal([&](Terminal &t, Pty &p) {
+            t.resize(cols, rows);
+            p.resize(cols, rows, fw, fh);
+        });
+    }
+    dirty = true;
+}
+
+void selectTab(int index) {
+    if (index < 0 || index >= int(tabs.size())) return;
+    if (tabNow >= 0 && tabNow < int(tabs.size()) && tabs[size_t(tabNow)]->terminal.get() == term) tabs[size_t(tabNow)]->scrolledBack = frameState.scrolledBack;
+    sel = Selection();
+    frameState.selected = false;
+    frameState.link = false;
+    Tab &t = *tabs[size_t(index)];
+    tabNow = index;
+    term = t.terminal.get();
+    pty = &t.pty;
+    frameState.scrolledBack = std::min(t.scrolledBack, term->historySize());
+    frameState.pictureKey = t.key;
+    frameState.cursorOn = true;
+    setTitle(t.title);
+    syncTabs();
+}
+
+/** Another tab: the same program as the first (the shell, or the ssh session), shown at once. */
+void newTab() {
+    if (!window) return; // in a space as its own panel (--space): one terminal
+    static int keys = 0;
+    int fw, fh, cols, rows;
+    surfaceSize(fw, fh);
+    gridFor(fw, fh, cols, rows);
+    auto tab = std::make_unique<Tab>();
+    Tab *t = tab.get();
+    t->key = ++keys;
+    t->terminal = std::make_unique<Terminal>(cols, rows);
+    t->terminal->setCellSize(look.cellW, look.cellH);
+    t->terminal->reply = [t](const std::string &s) { t->pty.write(s); };
+    t->terminal->titleChanged = [t](const std::string &title) {
+        t->title = title.empty() ? "shell" : title;
+        if (t->terminal.get() == term) setTitle(t->title);
+        syncTabs();
+    };
+    if (!t->pty.start(tabProgram, cols, rows, fw, fh)) {
+        std::cerr << "glasswork: could not start the program\n";
+        return;
+    }
+    t->reader = std::thread([t] {
+        char buffer[65536];
+        while (!t->ended && !t->closing) {
+            pollfd p{t->pty.fd(), POLLIN, 0};
+            if (poll(&p, 1, 100) <= 0) continue;
+            const long n = t->pty.read(buffer, sizeof buffer);
+            if (n < 0) {
+                t->ended = true;
+            } else if (n > 0) {
+                std::lock_guard<std::mutex> lock(t->lock);
+                t->pending.append(buffer, size_t(n));
+            }
+            glfwPostEmptyEvent();
+        }
+    });
+    tabs.push_back(std::move(tab));
+    selectTab(int(tabs.size()) - 1);
+}
+
+/** A tab closed, its program hung up; the one beside it is shown. The last one: the window goes. */
+void closeTab(int index) {
+    if (index < 0 || index >= int(tabs.size())) return;
+    Tab &t = *tabs[size_t(index)];
+    const bool wasShown = t.terminal.get() == term;
+    t.closing = true;
+    if (t.reader.joinable()) t.reader.join();
+    if (t.ended) lastStatus = t.pty.exitStatus();
+    if (wasShown) {
+        sel = Selection();
+        frameState.selected = false;
+        term = nullptr;
+        pty = &soloPty;
+    }
+    tabs.erase(tabs.begin() + index);
+    if (tabs.empty()) {
+        if (window) glfwSetWindowShouldClose(window, GLFW_TRUE);
+        return;
+    }
+    if (index < tabNow || (index == tabNow && tabNow >= int(tabs.size()))) tabNow--;
+    selectTab(std::clamp(tabNow, 0, int(tabs.size()) - 1));
+}
 
 // ── Files shown beside the terminal ──────────────────────────────────────────────────────
 //
@@ -1064,7 +1224,7 @@ void openLink(const std::string &written) {
     static std::atomic<bool> busy{false};
     if (busy.exchange(true)) return;
     const std::string host = sshHost, control = sshControl;
-    const int ptyFd = pty.fd();
+    const int ptyFd = pty->fd();
     // Where the viewer shows: in the space we were started for, in the one that read our
     // code (asked to connect to the viewer too), or in a window.
     const std::string space = window ? "" : spaceGiven;
@@ -1181,6 +1341,27 @@ void reportMouse(int button, bool press, int mods, bool motion) {
 
 void onMouseButton(GLFWwindow *, int button, int action, int mods) {
     if (button > 2) return;
+    // In the tab bar: a tab shown, the one shown closed (its ×), or another made (+).
+    static bool inBar = false;
+    if (button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_PRESS && look.top > 0 && !sel.dragging && mouseY * pixelScale < look.top) {
+        inBar = true;
+        int fw, fh;
+        surfaceSize(fw, fh);
+        const float x = float(mouseX) * pixelScale;
+        const TabBar bar = tabBar(look, fw, int(tabs.size()), tabNow);
+        if (x >= bar.plusL && x < bar.plusR) newTab();
+        else if (tabs.size() > 1 && x >= bar.closeL && x < bar.closeR) closeTab(tabNow);
+        else {
+            for (size_t i = 0; i < bar.tabs.size(); i++) {
+                if (x >= bar.tabs[i].first && x < bar.tabs[i].second) { selectTab(int(i)); break; }
+            }
+        }
+        return;
+    }
+    if (inBar && button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_RELEASE) {
+        inBar = false;
+        return;
+    }
     const int xb = button == GLFW_MOUSE_BUTTON_LEFT ? 0 : button == GLFW_MOUSE_BUTTON_MIDDLE ? 1 : 2;
     mouseHeld[xb] = action == GLFW_PRESS;
     // The program has the mouse when it asks for it, unless Shift is held: then it selects.
@@ -1308,7 +1489,7 @@ void onScroll(GLFWwindow *, double, double dy) {
 
 void onFocus(GLFWwindow *, int focused) {
     frameState.focused = focused != 0;
-    if (term->focusEvents()) pty.write(focused ? "\x1b[I" : "\x1b[O");
+    if (term->focusEvents()) pty->write(focused ? "\x1b[I" : "\x1b[O");
     dirty = true;
 }
 
@@ -1319,9 +1500,12 @@ void onFramebufferSize(GLFWwindow *, int w, int h) {
     if (cols != term->cols() || rows != term->rows()) {
         clearSelection(); // the text moves when it rewraps
         frameState.scrolledBack = 0;
+        for (auto &t : tabs) t->scrolledBack = 0;
     }
-    term->resize(cols, rows);
-    pty.resize(cols, rows, w, h);
+    eachTerminal([&](Terminal &t, Pty &p) {
+        t.resize(cols, rows);
+        p.resize(cols, rows, w, h);
+    });
     if (g.backend) g.backend->onFramebufferResize(w, h);
     dirty = true;
 }
@@ -1501,10 +1685,10 @@ int runSpace(const std::string &address, int cols, int rows, const std::vector<s
     Terminal terminal(cols, rows);
     term = &terminal;
     terminal.setCellSize(look.cellW, look.cellH);
-    terminal.reply = [](const std::string &s) { pty.write(s); };
+    terminal.reply = [](const std::string &s) { pty->write(s); };
     terminal.titleChanged = [](const std::string &t) { setTitle(t); };
     terminal.bell = [] { spaceSend(S_BELL, {}); };
-    if (!pty.start(program, cols, rows, spaceW, spaceH)) {
+    if (!pty->start(program, cols, rows, spaceW, spaceH)) {
         std::cerr << "glasswork: could not start the program\n";
         return 1;
     }
@@ -1520,18 +1704,18 @@ int runSpace(const std::string &address, int cols, int rows, const std::vector<s
         syncNotice();
         int wait = int(std::max(0.0, std::min(blinkAt, t0 + 0.25) - t0) * 1000) + 1;
         if (const double frameDue = terminal.animate(t0)) wait = std::clamp(int((frameDue - t0) * 1000) + 1, 1, wait);
-        pollfd fds[2] = {{pty.fd(), POLLIN, 0}, {spaceFd, POLLIN, 0}};
+        pollfd fds[2] = {{pty->fd(), POLLIN, 0}, {spaceFd, POLLIN, 0}};
         poll(fds, 2, wait);
         if (fds[0].revents) {
             // All there is now, then one frame for it.
             for (;;) {
-                const long n = pty.read(buffer, sizeof buffer);
+                const long n = pty->read(buffer, sizeof buffer);
                 if (n < 0) { ended = true; break; }
                 if (n == 0) break;
                 terminal.feed(buffer, size_t(n));
                 frameState.cursorOn = true;
                 blinkAt = now() + 0.6;
-                pollfd again{pty.fd(), POLLIN, 0};
+                pollfd again{pty->fd(), POLLIN, 0};
                 if (poll(&again, 1, 0) <= 0) break;
             }
         }
@@ -1569,7 +1753,7 @@ int runSpace(const std::string &address, int cols, int rows, const std::vector<s
     }
     const bool programEnded = ended && !spaceGone;
     ended = true;
-    const int status = programEnded ? pty.exitStatus() : 0;
+    const int status = programEnded ? pty->exitStatus() : 0;
     ::close(spaceFd);
     return status > 0 ? status : 0;
 }
@@ -1972,6 +2156,12 @@ int main(int argc, char **argv) {
         } else if (a == "--resize") {
             Action x{'r'};
             if (sscanf(next().c_str(), "%fx%f@%lf", &x.a, &x.b, &x.at) == 3) actions.push_back(x);
+        } else if (a == "--tabs") {
+            tabsAlways = true;
+        } else if (a.rfind("--tab-new@", 0) == 0 || a.rfind("--tab-next@", 0) == 0 || a.rfind("--tab-close@", 0) == 0) {
+            Action x{a.rfind("--tab-new@", 0) == 0 ? 'T' : a.rfind("--tab-next@", 0) == 0 ? 'N' : 'W'};
+            x.at = std::stod(a.substr(a.find('@') + 1));
+            actions.push_back(x);
         } else if (a.rfind("--print-selection@", 0) == 0) {
             Action x{'p'};
             x.at = std::stod(a.substr(18));
@@ -1982,6 +2172,7 @@ int main(int argc, char **argv) {
                 << "usage: glasswork [options] [-- program args…]\n"
                    "  --title NAME        the terminal's name (the window's, the panel's in a space), kept\n"
                    "                      whatever its programs ask for\n"
+                   "  --tabs              the tab bar from the start (else from the second tab: Cmd-T)\n"
                    "  --ssh HOST          a session on another machine (ssh HOST); a path clicked in its\n"
                    "                      text is fetched from there and shown\n"
                    "  --share             show the connection code at once, for glasses running rcspace\n"
@@ -2043,32 +2234,9 @@ int main(int argc, char **argv) {
     g.backend->onFramebufferResize(fw, fh);
     gridFor(fw, fh, cols, rows);
 
-    Terminal terminal(cols, rows);
-    term = &terminal;
-    terminal.setCellSize(look.cellW, look.cellH);
-    terminal.reply = [](const std::string &s) { pty.write(s); };
-    terminal.titleChanged = [](const std::string &t) { setTitle(t); };
-    if (!givenTitle.empty()) setTitle(givenTitle);
-
-    if (!pty.start(program, cols, rows, fw, fh)) {
-        std::cerr << "glasswork: could not start the program\n";
-        return 1;
-    }
-    std::thread reader([] {
-        char buffer[65536];
-        while (!ended) {
-            pollfd p{pty.fd(), POLLIN, 0};
-            if (poll(&p, 1, 250) <= 0) continue;
-            const long n = pty.read(buffer, sizeof buffer);
-            if (n < 0) {
-                ended = true;
-            } else if (n > 0) {
-                std::lock_guard<std::mutex> lock(inputLock);
-                pending.append(buffer, size_t(n));
-            }
-            glfwPostEmptyEvent();
-        }
-    });
+    tabProgram = program;
+    newTab();
+    if (tabs.empty()) return 1;
 
     glfwSetKeyCallback(window, onKey);
     glfwSetCharCallback(window, onChar);
@@ -2087,22 +2255,31 @@ int main(int argc, char **argv) {
     while (!glfwWindowShouldClose(window)) {
         const double t0 = now();
         double wait = std::max(0.0, std::min(blinkAt, t0 + 0.25) - t0);
-        if (const double frameDue = terminal.animate(t0)) wait = std::clamp(frameDue - t0, 0.0, wait); // an animated picture's next frame
+        if (const double frameDue = term->animate(t0)) wait = std::clamp(frameDue - t0, 0.0, wait); // an animated picture's next frame
         glfwWaitEventsTimeout(std::max(wait, 0.001));
         syncNotice();
 
-        std::string input;
-        {
-            std::lock_guard<std::mutex> lock(inputLock);
-            input.swap(pending);
+        // What each tab's program wrote, to its terminal (shown or not); a tab whose program
+        // ended closes, and with the last one the window.
+        for (size_t i = 0; i < tabs.size();) {
+            Tab &tab = *tabs[i];
+            std::string input;
+            {
+                std::lock_guard<std::mutex> lock(tab.lock);
+                input.swap(tab.pending);
+            }
+            if (!input.empty()) {
+                tab.terminal->feed(input.data(), input.size());
+                if (tab.terminal.get() == term) {
+                    if (benchRuns) allInput += input;
+                    frameState.cursorOn = true;
+                    blinkAt = now() + 0.6;
+                }
+            }
+            if (tab.ended && input.empty()) closeTab(int(i));
+            else i++;
         }
-        if (!input.empty()) {
-            terminal.feed(input.data(), input.size());
-            if (benchRuns) allInput += input;
-            frameState.cursorOn = true;
-            blinkAt = now() + 0.6;
-        }
-        if (ended && input.empty()) break;
+        if (tabs.empty()) break;
         // A space read our code and connected: it is told who we are, and gets the screen from
         // now on; what it sends is input as the window's (its size and scale are not ours to follow).
         if (spaceJoined.exchange(false)) {
@@ -2133,8 +2310,8 @@ int main(int argc, char **argv) {
             dirty = true;
         }
         static bool wasAlt = false;
-        if (terminal.altScreen() != wasAlt) {
-            wasAlt = terminal.altScreen();
+        if (term->altScreen() != wasAlt) {
+            wasAlt = term->altScreen();
             clearSelection();
         }
 
@@ -2162,25 +2339,32 @@ int main(int argc, char **argv) {
             } else if (k.kind == 'r') {
                 glfwSetWindowSize(window, int(std::ceil((k.a * look.cellW + 2 * look.pad) / pixelScale)),
                                   int(std::ceil((k.b * look.cellH + 2 * look.pad) / pixelScale)));
+            } else if (k.kind == 'T') {
+                newTab();
+            } else if (k.kind == 'N') {
+                if (!tabs.empty()) selectTab((tabNow + 1) % int(tabs.size()));
+            } else if (k.kind == 'W') {
+                closeTab(tabNow);
+                if (tabs.empty()) break;
             } else if (k.kind == 'p') {
-                std::cerr << "selection: " << (frameState.selected ? "[" + terminal.text(frameState.selFrom, frameState.selTo) + "]" : "none") << "\n";
+                std::cerr << "selection: " << (frameState.selected ? "[" + term->text(frameState.selFrom, frameState.selTo) + "]" : "none") << "\n";
             }
         }
         if (t >= blinkAt) {
             blinkAt = t + 0.6;
-            if (terminal.cursorBlinks() && frameState.focused && frameState.scrolledBack == 0) {
+            if (term->cursorBlinks() && frameState.focused && frameState.scrolledBack == 0) {
                 frameState.cursorOn = !frameState.cursorOn;
                 dirty = true;
             }
         }
         if (benchRuns && t - start >= snapshotAfter) {
-            bench(terminal, benchRuns);
+            bench(*term, benchRuns);
             break;
         }
         const bool snapshotDue = !snapshot.empty() && t - start >= snapshotAfter;
         if (snapshotDue) frameState.cursorOn = true;
-        if (terminal.generation() != shownGeneration || dirty || snapshotDue) {
-            shownGeneration = terminal.generation();
+        if (term->generation() != shownGeneration || dirty || snapshotDue) {
+            shownGeneration = term->generation();
             dirty = false;
             buildAndPlay();
             glfwGetFramebufferSize(window, &fw, &fh);
@@ -2188,7 +2372,7 @@ int main(int argc, char **argv) {
             if (g.paintCtx) g.paintCtx->setUrlImageResolver(pictureFor);
             renderFrame(0);
             if (debug) {
-                std::cerr << "frame " << terminal.cols() << "x" << terminal.rows() << " · " << frameBytes << " bytes · build "
+                std::cerr << "frame " << term->cols() << "x" << term->rows() << " · " << frameBytes << " bytes · build "
                           << std::fixed << std::setprecision(2) << buildMs << " ms, load " << loadMs << " ms\n";
             }
             if (snapshotDue) {
@@ -2200,10 +2384,14 @@ int main(int argc, char **argv) {
             glfwSwapBuffers(window);
         }
     }
-    const bool programEnded = ended;
     ended = true;
-    reader.join();
-    const int status = programEnded ? pty.exitStatus() : 0; // else the Pty hangs it up
+    term = nullptr;
+    for (auto &t : tabs) { // those still open: their programs are hung up
+        t->closing = true;
+        if (t->reader.joinable()) t->reader.join();
+    }
+    const int status = tabs.empty() ? lastStatus : 0;
+    tabs.clear();
     g.paintCtx.reset();
     g.context.reset();
     g.doc.reset();

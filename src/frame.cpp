@@ -189,8 +189,24 @@ uint32_t Look::resolve(const Color &c, bool fg) const {
     return foreground;
 }
 
-std::string pictureName(const TermImage &image) {
-    return "gw:" + std::to_string(image.id) + "-" + std::to_string(image.serial) + "-" + std::to_string(image.current);
+std::string pictureName(const TermImage &image, int key) {
+    return "gw:" + std::to_string(key) + "." + std::to_string(image.id) + "-" + std::to_string(image.serial) + "-" + std::to_string(image.current);
+}
+
+TabBar tabBar(const Look &look, int width, int count, int current) {
+    TabBar bar;
+    float l, t, r, b;
+    hideButton(look, width, l, t, r, b); // the window's buttons are at the right: the tabs stop before
+    const float plus = look.top;
+    const float each = std::floor(std::min(look.cellW * 24, (l - look.pad - plus) / float(std::max(1, count))));
+    for (int i = 0; i < count; i++) bar.tabs.push_back({float(i) * each, float(i + 1) * each});
+    bar.plusL = float(count) * each;
+    bar.plusR = bar.plusL + plus;
+    if (current >= 0 && current < count) {
+        bar.closeR = bar.tabs[size_t(current)].second - std::round(look.cellW * 0.5f);
+        bar.closeL = bar.closeR - look.cellW * 2;
+    }
+    return bar;
 }
 
 void shareButton(const Look &look, int width, float &l, float &t, float &r, float &b) {
@@ -415,13 +431,13 @@ std::vector<uint8_t> buildFrame(const Terminal &term, const Look &look, const Fr
             if (!image || image->png.empty()) continue;
             auto id = bitmapIds.find(p.image);
             if (id == bitmapIds.end()) {
-                id = bitmapIds.emplace(p.image, state.namedPictures ? w.bitmapNamed(pictureName(*image), image->width, image->height)
+                id = bitmapIds.emplace(p.image, state.namedPictures ? w.bitmapNamed(pictureName(*image, state.pictureKey), image->width, image->height)
                                                                     : w.bitmap(image->shown(), image->width, image->height)).first;
             }
             float pw, ph;
             p.size(look.cellW, look.cellH, pw, ph);
             const float l = std::round(look.pad + float(p.col) * look.cellW) + float(p.offX);
-            const float t = look.pad + float(row) * look.cellH + float(p.offY);
+            const float t = look.pad + look.top + float(row) * look.cellH + float(p.offY);
             w.color(0xFFFFFFFF);
             if (p.sx == 0 && p.sy == 0 && p.sw == image->width && p.sh == image->height) w.drawBitmap(id->second, l, t, l + pw, t + ph);
             else w.drawBitmapPart(id->second, float(p.sx), float(p.sy), float(p.sx + p.sw), float(p.sy + p.sh), l, t, l + pw, t + ph);
@@ -440,7 +456,7 @@ std::vector<uint8_t> buildFrame(const Terminal &term, const Look &look, const Fr
     std::vector<Resolved> res(static_cast<size_t>(cols));
     for (int y = 0; y < rows; y++) {
         const Line &cells = term.visibleLine(y, back);
-        const float top = look.pad + float(y) * chh;
+        const float top = look.pad + look.top + float(y) * chh;
         for (int x = 0; x < cols; x++) {
             res[size_t(x)] = resolveCell(cells[size_t(x)], look, term.reverseVideo());
         }
@@ -573,7 +589,7 @@ std::vector<uint8_t> buildFrame(const Terminal &term, const Look &look, const Fr
                     if (r > l && b > t) {
                         auto bid = bitmapIds.find(id);
                         if (bid == bitmapIds.end()) {
-                            bid = bitmapIds.emplace(id, state.namedPictures ? w.bitmapNamed(pictureName(*image), image->width, image->height)
+                            bid = bitmapIds.emplace(id, state.namedPictures ? w.bitmapNamed(pictureName(*image, state.pictureKey), image->width, image->height)
                                                                             : w.bitmap(image->shown(), image->width, image->height)).first;
                         }
                         const float dx = edge(x) - float(pcol) * cw, dy = top - float(prow) * chh;
@@ -625,7 +641,7 @@ std::vector<uint8_t> buildFrame(const Terminal &term, const Look &look, const Fr
     // The cursor when it is not a filled block: a bar, an underline, or an outline when the
     // window is not focused.
     if (cursorShown && !blockCursor && (state.cursorOn || !state.focused)) {
-        const float x = edge(term.cursorX()), y = look.pad + float(term.cursorY()) * chh;
+        const float x = edge(term.cursorX()), y = look.pad + look.top + float(term.cursorY()) * chh;
         const float cw = edge(term.cursorX() + 1) - x;
         const float t = std::max(2.0f, line * 2);
         w.color(look.cursor);
@@ -641,12 +657,64 @@ std::vector<uint8_t> buildFrame(const Terminal &term, const Look &look, const Fr
         }
     }
 
+    // The tabs, in a bar at the top: the one shown lit, with its × ; then + for another.
+    if (look.top > 0 && !state.tabs.empty()) {
+        const int count = int(state.tabs.size());
+        const TabBar bar = tabBar(look, width, count, state.tabNow);
+        const float line = std::max(1.0f, std::round(look.pad / 8));
+        const float textY = std::round((look.top - look.cellH) / 2) + look.baseline;
+        auto say = [&](const std::string &s, float x, uint32_t color) {
+            size_t n = 0;
+            for (unsigned char c : s) n += (c & 0xC0) != 0x80;
+            const int id = w.text(s);
+            w.color(color);
+            w.textRun(id, 0, int(n), x, textY);
+        };
+        w.color(0xFF171B23);
+        w.rect(0, 0, float(width), look.top);
+        w.color(0xFF2A303A);
+        w.rect(0, look.top - line, float(width), look.top);
+        for (int i = 0; i < count; i++) {
+            const float l = bar.tabs[size_t(i)].first, r = bar.tabs[size_t(i)].second;
+            const bool shown = i == state.tabNow;
+            if (shown) {
+                w.color(screenBg);
+                w.rect(l, 0, r, look.top);
+                w.color(0xFF62A6E8);
+                w.rect(l, 0, r, line * 2);
+            } else {
+                w.color(0xFF2A303A);
+                w.rect(r - line, look.top * 0.25f, r, look.top * 0.75f);
+            }
+            // Its number and name, cut to what fits.
+            std::string label = std::to_string(i + 1) + " " + state.tabs[size_t(i)];
+            const int room = int((r - l) / look.cellW) - 2 - (shown ? 3 : 0);
+            size_t bytes = 0;
+            int cells = 0;
+            while (bytes < label.size() && cells < room) {
+                bytes++;
+                while (bytes < label.size() && (static_cast<unsigned char>(label[bytes]) & 0xC0) == 0x80) bytes++;
+                cells++;
+            }
+            if (bytes < label.size() && cells > 1) {
+                bytes--; // its last character makes way for the mark that it is cut
+                while (bytes > 0 && (static_cast<unsigned char>(label[bytes]) & 0xC0) == 0x80) bytes--;
+                label = label.substr(0, bytes) + "\xE2\x80\xA6";
+            } else {
+                label.resize(bytes);
+            }
+            if (room > 0) say(label, l + look.cellW, shown ? look.foreground : 0xFF8A93A0);
+            if (shown && count > 1) say("\xC3\x97", bar.closeL + look.cellW * 0.5f, 0xFF8A93A0);
+        }
+        say("+", std::round((bar.plusL + bar.plusR - look.cellW) / 2), 0xFFC9D0D9);
+    }
+
     // Scrolled into the history: a thin bar at the right says where.
     if (back > 0) {
         const float total = float(term.historySize() + rows);
-        const float h = float(height) - 2 * look.pad;
+        const float h = float(height) - 2 * look.pad - look.top;
         const float barH = std::max(h * float(rows) / total, 24.0f);
-        const float barTop = look.pad + (h - barH) * float(term.historySize() - back) / float(term.historySize());
+        const float barTop = look.pad + look.top + (h - barH) * float(term.historySize() - back) / float(term.historySize());
         w.color(0x80FFFFFF & look.foreground);
         w.rect(float(width) - look.pad * 0.6f, barTop, float(width) - look.pad * 0.2f, barTop + barH);
     }
