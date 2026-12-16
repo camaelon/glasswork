@@ -36,7 +36,14 @@ is typed in the window still goes to the terminal.
 A path in the terminal's text that can be shown (a PDF, an image, a `.rc` document) is
 underlined under the pointer, and a click on it (a tap, in a space) opens the file in a viewer:
 a window of its own, or a panel beside the terminal when it shows in a space. Arrows, the
-wheel or a click turn a PDF's pages. Pictures and files for the program: Cmd-V with a picture on the clipboard and no text (a
+wheel or a click turn a PDF's pages. Addresses are links too, underlined under the pointer and opened in this machine's browser by a
+click: web addresses (`http://…`, `https://…`) and short links, `go/somedoc`, `b/123456789`,
+`aosp/123456`, opened as `http://go/somedoc` and so on. `--short-links LIST` says which first
+parts count, a `#` after those only a number may follow (the default:
+`go,g,who,b#,cl#,aosp#,ag#,crbug#,crrev#`); so `b/src/main.c` in a diff and `go/src/fmt` are
+not links.
+
+Pictures and files for the program: Cmd-V with a picture on the clipboard and no text (a
 screenshot; Cmd-Shift-V: the picture or the files even when there is text), or files dropped
 on the window, paste their paths where the program is. In an `--ssh` session they are copied
 first to `~/.cache/glasswork/pastes` on the other machine, over the session's connection, and

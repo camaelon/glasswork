@@ -264,6 +264,7 @@ void setClipboard(const std::string &text) {
 }
 
 std::string lastTitle = "glasswork";
+std::string openWith;   // --open-with: the program addresses are opened with, in place of the browser
 std::string givenTitle; // --title: the terminal's name, kept whatever its programs ask for
 
 void setTitle(const std::string &title) {
@@ -1464,6 +1465,20 @@ void reportMouse(int button, bool press, int mods, bool motion) {
     }
 }
 
+/** An address opened in the browser of this machine (the one glasswork runs on). */
+void openAddress(const std::string &url) {
+    if (!openWith.empty()) { // for testing: said, not opened
+        spawnDetached({openWith, url}, nullptr);
+        return;
+    }
+#ifdef __APPLE__
+    const bool ok = spawnDetached({"open", url}, nullptr);
+#else
+    const bool ok = spawnDetached({"xdg-open", url}, nullptr);
+#endif
+    if (!ok) notice("Could not open " + url, 6);
+}
+
 void onMouseButton(GLFWwindow *, int button, int action, int mods) {
     if (button > 2) return;
     // In the tab bar: a tab shown, the one shown closed (its ×), or another made (+).
@@ -1520,13 +1535,15 @@ void onMouseButton(GLFWwindow *, int button, int action, int mods) {
             else if (held >= 0.8) say << ": a path, but held too long (0.8 s at most)";
             else if (!(end.found && link.from == end.from && link.to == end.to)) say << ": a path, but let go off it (a drag: selects)";
             else {
-                say << ": the path " << link.path << ", opened";
+                if (link.url.empty()) say << ": the path " << link.path << ", opened";
+                else say << ": the address " << link.url << ", opened in the browser";
                 open = true;
             }
             std::cerr << say.str() << "\n";
             if (open) {
                 if (frameState.selected) clearSelection();
-                openLink(link.path);
+                if (link.url.empty()) openLink(link.path);
+                else openAddress(link.url);
             }
         }
         return;
@@ -2292,6 +2309,10 @@ int main(int argc, char **argv) {
                 actionFiles.push_back(v.substr(0, at));
                 actions.push_back(x);
             }
+        } else if (a == "--short-links") {
+            setShortLinks(next());
+        } else if (a == "--open-with") { // for testing: this program in place of the browser
+            openWith = next();
         } else if (a == "--tabs") {
             tabsAlways = true;
         } else if (a.rfind("--tab-new@", 0) == 0 || a.rfind("--tab-next@", 0) == 0 || a.rfind("--tab-close@", 0) == 0) {
@@ -2308,6 +2329,9 @@ int main(int argc, char **argv) {
                 << "usage: glasswork [options] [-- program args…]\n"
                    "  --title NAME        the terminal's name (the window's, the panel's in a space), kept\n"
                    "                      whatever its programs ask for\n"
+                   "  --short-links LIST  what reads as a short link, opened in the browser as http://…:\n"
+                   "                      first parts, a # after those only a number follows\n"
+                   "                      (go,g,who,b#,cl#,aosp#,ag#,crbug#,crrev#)\n"
                    "  --tabs              the tab bar from the start (else from the second tab: Cmd-T)\n"
                    "  --ssh HOST          a session on another machine (ssh HOST); a path clicked in its\n"
                    "                      text is fetched from there and shown\n"
