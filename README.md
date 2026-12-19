@@ -58,6 +58,11 @@ the top names them (`--tabs`: from the start): a click shows a tab, × closes it
 a space that shows the terminal gets the bar too, and its taps do the same. Each tab's program
 runs on while another is shown, and a tab closes when its program ends.
 
+`--send TEXT` types text to the program once it is ready for it: a shell's prompt written and
+quiet; with `--ssh`, once the connection is made and the login done (never into a question for a
+password), and the other machine's shell has written. `\n` is the Enter key:
+`glasswork --ssh devbox --send 'cd proj && jetski\n'`. It goes to the first tab only.
+
 `--title NAME` names the terminal (its window, its panel in a space), whatever its programs
 ask for. With `--ssh HOST` the terminal is a session on another
 machine (`ssh HOST`, its connection shared), and the file is fetched from there with `scp`

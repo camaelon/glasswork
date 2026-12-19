@@ -1694,6 +1694,46 @@ std::string unescape(const std::string &s) {
 
 struct Typed { std::string text; double at; bool done = false; };
 
+// ── Text given at the start (--send): typed to the first program once it is there to take it ──
+// A shell: once it has written (its prompt) and gone quiet. An --ssh session: once the
+// connection is made (the login done: never typed into a question for a password), and the
+// other machine's shell has written and gone quiet.
+
+std::string startText;
+int startKey = 1;                     // the tab it is for: the first
+double startOutputAt = 0;             // when its program last wrote
+std::atomic<bool> startConnected{false};
+double startConnectedAt = 0;
+bool startChecking = false;
+
+void startTick(Pty &to, double t, double began) {
+    if (startText.empty()) return;
+    double since = startOutputAt;
+    if (!sshHost.empty()) {
+        if (!startChecking) {
+            startChecking = true;
+            // Whether the shared connection is up, asked of ssh itself, until it is.
+            std::thread([host = sshHost, control = sshControl] {
+                for (int n = 0; n < 4000 && !startConnected; n++) {
+                    if (runCommand({"ssh", "-O", "check", "-o", "ControlPath=" + control, host}, nullptr) == 0) startConnected = true;
+                    else usleep(250000);
+                }
+            }).detach();
+        }
+        if (!startConnected) return;
+        if (startConnectedAt == 0) startConnectedAt = t;
+        since = std::max(since, startConnectedAt);
+        if (startOutputAt == 0 || t - since < 0.5) return;
+    } else if (startOutputAt == 0 ? t - began < 3 : t - since < 0.3) {
+        return; // (a program that writes nothing gets it after 3 s)
+    }
+    std::string text;
+    text.swap(startText);
+    for (char &c : text) if (c == '\n') c = '\r'; // a new line is the Enter key
+    to.write(text);
+    std::cerr << "glasswork: sent the text given at the start (" << text.size() << " bytes)\n";
+}
+
 // ── In an rcspace ────────────────────────────────────────────────────────────────────────
 
 bool readAll(int fd, uint8_t *p, size_t n) {
@@ -1867,6 +1907,7 @@ int runSpace(const std::string &address, int cols, int rows, const std::vector<s
         syncNotice();
         int wait = int(std::max(0.0, std::min(blinkAt, t0 + 0.25) - t0) * 1000) + 1;
         if (const double frameDue = terminal.animate(t0)) wait = std::clamp(int((frameDue - t0) * 1000) + 1, 1, wait);
+        startTick(*pty, t0, start);
         pollfd fds[2] = {{pty->fd(), POLLIN, 0}, {spaceFd, POLLIN, 0}};
         poll(fds, 2, wait);
         if (fds[0].revents) {
@@ -1876,6 +1917,7 @@ int runSpace(const std::string &address, int cols, int rows, const std::vector<s
                 if (n < 0) { ended = true; break; }
                 if (n == 0) break;
                 terminal.feed(buffer, size_t(n));
+                startOutputAt = now();
                 frameState.cursorOn = true;
                 blinkAt = now() + 0.6;
                 pollfd again{pty->fd(), POLLIN, 0};
@@ -2307,6 +2349,7 @@ int main(int argc, char **argv) {
         else if (a == "--from") viewFrom = next();
         else if (a == "--control") viewControl = next();
         else if (a == "--in-use") screenHidden = true;
+        else if (a == "--send") startText += unescape(next());
         else if (a == "--type") {
             const std::string v = next();
             const size_t at = v.rfind('@');
@@ -2350,6 +2393,8 @@ int main(int argc, char **argv) {
                 << "usage: glasswork [options] [-- program args…]\n"
                    "  --title NAME        the terminal's name (the window's, the panel's in a space), kept\n"
                    "                      whatever its programs ask for\n"
+                   "  --send TEXT         typed to the program once it is ready (a shell's prompt; with --ssh,\n"
+                   "                      once connected and logged in); \\n is the Enter key\n"
                    "  --short-links LIST  what reads as a short link, opened in the browser as http://…:\n"
                    "                      first parts, a # after those only a number follows\n"
                    "                      (go,g,who,b#,cl#,aosp#,ag#,crbug#,crrev#)\n"
@@ -2451,6 +2496,7 @@ int main(int argc, char **argv) {
                 input.swap(tab.pending);
             }
             if (!input.empty()) {
+                if (tab.key == startKey) startOutputAt = now();
                 tab.terminal->feed(input.data(), input.size());
                 if (tab.terminal.get() == term) {
                     if (benchRuns) allInput += input;
@@ -2460,6 +2506,12 @@ int main(int argc, char **argv) {
             }
             if (tab.ended && input.empty()) closeTab(int(i));
             else i++;
+        }
+        if (!startText.empty()) {
+            Tab *first = nullptr;
+            for (auto &tab : tabs) if (tab->key == startKey) first = tab.get();
+            if (first) startTick(first->pty, now(), start);
+            else startText.clear(); // its tab is gone
         }
         if (tabs.empty()) break;
         pasteBrought();
