@@ -154,6 +154,8 @@ public:
     /** What the terminal answers the program (device attributes, cursor position). */
     std::function<void(const std::string &)> reply;
     std::function<void()> bell;
+    /** Text a program puts on the clipboard (OSC 52): what it selected and copied itself, over ssh too. */
+    std::function<void(const std::string &)> clipboardSet;
     std::function<void(const std::string &)> titleChanged;
     /**
      * A color as it is drawn (0xRRGGBB), for the programs that ask (OSC 4, 10, 11, 12; whether

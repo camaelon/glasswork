@@ -400,7 +400,7 @@ void Terminal::byte(uint8_t c) {
     case State::Osc:
         if (c == 0x07) { osc(true); state_ = State::Ground; }
         else if (c == 0x1b) state_ = State::OscEscape;
-        else if (osc_.size() < 4096) osc_ += char(c);
+        else if (osc_.size() < (8u << 20)) osc_ += char(c); // (text for the clipboard can be long)
         return;
     case State::OscEscape:
         if (c == '\\') { osc(); state_ = State::Ground; return; }
@@ -1020,7 +1020,31 @@ void Terminal::osc(bool bell) {
         snprintf(rgb, sizeof rgb, "rgb:%02x%02x/%02x%02x/%02x%02x", (c >> 16) & 0xff, (c >> 16) & 0xff, (c >> 8) & 0xff, (c >> 8) & 0xff, c & 0xff, c & 0xff);
         reply("\x1b]" + what + ";" + rgb + (bell ? "\x07" : "\x1b\\"));
     };
-    if (code == "10" || code == "11" || code == "12") {
+    if (code == "52") {
+        // 52;<which>;<base64>: the text is put on the clipboard (whichever is named: there is
+        // one). A ? in place of the text asks for the clipboard's: not answered, a program
+        // (or a file shown with cat) has no business reading it.
+        const size_t mid = value.find(';');
+        const std::string data = mid == std::string::npos ? std::string() : value.substr(mid + 1);
+        if (clipboardSet && data != "?") {
+            std::string text;
+            uint32_t acc = 0;
+            int bits = 0;
+            for (unsigned char ch : data) {
+                int v;
+                if (ch >= 'A' && ch <= 'Z') v = ch - 'A';
+                else if (ch >= 'a' && ch <= 'z') v = ch - 'a' + 26;
+                else if (ch >= '0' && ch <= '9') v = ch - '0' + 52;
+                else if (ch == '+' || ch == '-') v = 62;
+                else if (ch == '/' || ch == '_') v = 63;
+                else continue;
+                acc = acc << 6 | uint32_t(v);
+                bits += 6;
+                if (bits >= 8) { bits -= 8; text += char((acc >> bits) & 0xff); }
+            }
+            clipboardSet(text);
+        }
+    } else if (code == "10" || code == "11" || code == "12") {
         // 10;?;? asks for the text's color then the ground's: each ? is the next one's.
         int which = std::stoi(code);
         size_t at = 0;

@@ -286,6 +286,13 @@ void setTitle(const std::string &title) {
     }
 }
 
+/** Text a program copied itself (OSC 52): on the clipboard, as what is copied here is. */
+void programCopied(const std::string &text) {
+    if (text.empty()) return;
+    setClipboard(text);
+    std::cerr << "glasswork: the program put " << text.size() << " bytes on the clipboard\n";
+}
+
 // ── The connection code: the terminal brought to a space that reads it ──────────────────
 
 constexpr int SHARE_PORT = 47910;   // where we wait for the space (the code leaves it out)
@@ -1166,6 +1173,7 @@ void newTab() {
     t->terminal = std::make_unique<Terminal>(cols, rows);
     t->terminal->setCellSize(look.cellW, look.cellH);
     t->terminal->colorOf = screenColor;
+    t->terminal->clipboardSet = programCopied;
     t->terminal->reply = [t](const std::string &s) { t->pty.write(s); };
     t->terminal->titleChanged = [t](const std::string &title) {
         t->title = title.empty() ? "shell" : title;
@@ -1461,16 +1469,18 @@ void updateHover() {
 void reportMouse(int button, bool press, int mods, bool motion) {
     int col, row;
     cellAt(mouseX, mouseY, col, row);
+    // (Written as it is, not as typing is: a selection made here with Shift stays while the
+    // pointer goes on moving over a program that follows it.)
     int b = button + (motion ? 32 : 0);
     if (mods & GLFW_MOD_SHIFT) b += 4;
     if (mods & GLFW_MOD_ALT) b += 8;
     if (mods & GLFW_MOD_CONTROL) b += 16;
     if (term->mouseSgr()) {
-        send("\x1b[<" + std::to_string(b) + ";" + std::to_string(col) + ";" + std::to_string(row) + (press ? "M" : "m"));
+        pty->write("\x1b[<" + std::to_string(b) + ";" + std::to_string(col) + ";" + std::to_string(row) + (press ? "M" : "m"));
     } else {
         if (!press) b = 3 + (b & ~3);
         if (col > 222 || row > 222) return;
-        send(std::string("\x1b[M") + char(32 + b) + char(32 + col) + char(32 + row));
+        pty->write(std::string("\x1b[M") + char(32 + b) + char(32 + col) + char(32 + row));
     }
 }
 
@@ -1837,6 +1847,7 @@ int runSpace(const std::string &address, int cols, int rows, const std::vector<s
     term = &terminal;
     terminal.setCellSize(look.cellW, look.cellH);
     terminal.colorOf = screenColor;
+    terminal.clipboardSet = programCopied;
     terminal.reply = [](const std::string &s) { pty->write(s); };
     terminal.titleChanged = [](const std::string &t) { setTitle(t); };
     terminal.bell = [] { spaceSend(S_BELL, {}); };
