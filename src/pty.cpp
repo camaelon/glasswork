@@ -70,6 +70,7 @@ bool Pty::start(const std::vector<std::string> &argv, int cols, int rows, int wi
     if (pid == 0) {
         setenv("TERM", "xterm-256color", 1);
         setenv("COLORTERM", "truecolor", 1);
+        setenv("COLORFGBG", "15;0", 1); // light text on a dark ground, for the programs that go by this
         setenv("TERM_PROGRAM", "glasswork", 1);
         unsetenv("TERM_PROGRAM_VERSION");
         if (!getenv("LANG")) setenv("LANG", "en_US.UTF-8", 1);

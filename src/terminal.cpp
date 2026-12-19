@@ -398,7 +398,7 @@ void Terminal::byte(uint8_t c) {
     // Strings (OSC, DCS…) take bytes raw until their terminator.
     switch (state_) {
     case State::Osc:
-        if (c == 0x07) { osc(); state_ = State::Ground; }
+        if (c == 0x07) { osc(true); state_ = State::Ground; }
         else if (c == 0x1b) state_ = State::OscEscape;
         else if (osc_.size() < 4096) osc_ += char(c);
         return;
@@ -879,6 +879,15 @@ void Terminal::csi(uint8_t final) {
     case 'm': sgr(); break;
     case 'n':
         if (!reply) break;
+        if (private_ == '?') {
+            // Whether the screen is dark or light (996): 997;1 dark, 997;2 light.
+            if (param(0, 0) == 996 && colorOf) {
+                const uint32_t g = colorOf(257);
+                const float l = (0.2126f * float((g >> 16) & 0xff) + 0.7152f * float((g >> 8) & 0xff) + 0.0722f * float(g & 0xff)) / 255;
+                reply(l < 0.5f ? "\x1b[?997;1n" : "\x1b[?997;2n");
+            }
+            break;
+        }
         if (param(0, 0) == 5) reply("\x1b[0n");
         else if (param(0, 0) == 6) {
             const int y = originMode_ ? cy_ - top_ : cy_;
@@ -997,10 +1006,46 @@ void Terminal::sgr() {
     }
 }
 
-void Terminal::osc() {
+void Terminal::osc(bool bell) {
     const size_t semi = osc_.find(';');
     const std::string code = osc_.substr(0, semi);
     const std::string value = semi == std::string::npos ? std::string() : osc_.substr(semi + 1);
+    // Colors asked for (a ? in place of one): programs find out this way whether the screen
+    // is dark, and choose their own colors by it. Answered in xterm's form, ended as the
+    // question was. (Colors set this way are not taken: the screen keeps its own.)
+    auto answer = [&](const std::string &what, int which) {
+        if (!reply || !colorOf) return;
+        const uint32_t c = colorOf(which);
+        char rgb[40];
+        snprintf(rgb, sizeof rgb, "rgb:%02x%02x/%02x%02x/%02x%02x", (c >> 16) & 0xff, (c >> 16) & 0xff, (c >> 8) & 0xff, (c >> 8) & 0xff, c & 0xff, c & 0xff);
+        reply("\x1b]" + what + ";" + rgb + (bell ? "\x07" : "\x1b\\"));
+    };
+    if (code == "10" || code == "11" || code == "12") {
+        // 10;?;? asks for the text's color then the ground's: each ? is the next one's.
+        int which = std::stoi(code);
+        size_t at = 0;
+        while (at <= value.size() && which <= 12) {
+            size_t end = value.find(';', at);
+            if (end == std::string::npos) end = value.size();
+            if (value.compare(at, end - at, "?") == 0) answer(std::to_string(which), which == 10 ? 256 : which == 11 ? 257 : 258);
+            which++;
+            at = end + 1;
+        }
+    } else if (code == "4") { // 4;n;?;m;?…
+        size_t at = 0;
+        while (at < value.size()) {
+            const size_t mid = value.find(';', at);
+            if (mid == std::string::npos) break;
+            size_t end = value.find(';', mid + 1);
+            if (end == std::string::npos) end = value.size();
+            const std::string index = value.substr(at, mid - at);
+            if (value.compare(mid + 1, end - mid - 1, "?") == 0 && !index.empty() && index.size() <= 3 && index.find_first_not_of("0123456789") == std::string::npos) {
+                const int n = std::stoi(index);
+                if (n >= 0 && n < 256) answer("4;" + index, n);
+            }
+            at = end + 1;
+        }
+    }
     if (code == "0" || code == "2") {
         title_ = value;
         if (titleChanged) titleChanged(title_);

@@ -141,6 +141,14 @@ std::vector<std::string> tabProgram;    // what a tab runs: the shell, or the ss
 bool tabsAlways = false;                // --tabs: the bar even for one
 int lastStatus = 0;                     // how the program that ended last did
 
+/** A color as drawn, for the programs that ask (Terminal::colorOf). */
+uint32_t screenColor(int which) {
+    if (which == 256) return look.foreground & 0xFFFFFF;
+    if (which == 257) return look.background & 0xFFFFFF;
+    if (which == 258) return look.cursor & 0xFFFFFF;
+    return look.resolve({Color::Indexed, uint32_t(which & 0xff)}, true) & 0xFFFFFF;
+}
+
 /** Every terminal and its program: the tabs', or the only one. */
 template <typename F>
 void eachTerminal(F fn) {
@@ -1157,6 +1165,7 @@ void newTab() {
     t->key = ++keys;
     t->terminal = std::make_unique<Terminal>(cols, rows);
     t->terminal->setCellSize(look.cellW, look.cellH);
+    t->terminal->colorOf = screenColor;
     t->terminal->reply = [t](const std::string &s) { t->pty.write(s); };
     t->terminal->titleChanged = [t](const std::string &title) {
         t->title = title.empty() ? "shell" : title;
@@ -1827,6 +1836,7 @@ int runSpace(const std::string &address, int cols, int rows, const std::vector<s
     Terminal terminal(cols, rows);
     term = &terminal;
     terminal.setCellSize(look.cellW, look.cellH);
+    terminal.colorOf = screenColor;
     terminal.reply = [](const std::string &s) { pty->write(s); };
     terminal.titleChanged = [](const std::string &t) { setTitle(t); };
     terminal.bell = [] { spaceSend(S_BELL, {}); };

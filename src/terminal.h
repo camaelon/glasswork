@@ -155,6 +155,12 @@ public:
     std::function<void(const std::string &)> reply;
     std::function<void()> bell;
     std::function<void(const std::string &)> titleChanged;
+    /**
+     * A color as it is drawn (0xRRGGBB), for the programs that ask (OSC 4, 10, 11, 12; whether
+     * the screen is dark): 0…255 the indexed ones, 256 the text's, 257 the ground's, 258 the
+     * cursor's. Not set: such questions get no answer.
+     */
+    std::function<uint32_t(int)> colorOf;
 
     /** Bumped on every change, so a frame is built only when something changed. */
     uint64_t generation() const { return generation_; }
@@ -220,7 +226,7 @@ private:
     void control(uint8_t c);
     void escape(uint8_t c);
     void csi(uint8_t final);
-    void osc();
+    void osc(bool bell = false);
     void sgr();
     void setMode(int mode, bool priv, bool on);
     int param(size_t i, int fallback) const;
