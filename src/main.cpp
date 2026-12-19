@@ -1295,7 +1295,7 @@ bool spawnDetached(const std::vector<std::string> &argv, int *readFd) {
         if (fork() != 0) _exit(0);
         if (readFd) dup2(fds[1], 1);
         for (int fd = 3; fd < 1024; fd++) close(fd);
-        execv(args[0], args.data());
+        execvp(args[0], args.data()); // (found on the PATH: open, xdg-open)
         _exit(127);
     }
     if (readFd) {
